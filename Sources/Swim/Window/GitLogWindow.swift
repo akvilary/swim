@@ -709,40 +709,26 @@ class GitLogWindow: Window {
         }
     }
 
-    /// The typing surface — the branch picker's input row: prompt +
-    /// query in the plate colors; the caret itself is the terminal's
-    /// insert bar (see cursorRenderInfo). The visible window into the
-    /// text follows the shared pure policy (`InputLine`, SwimCore —
-    /// tested, cell-aware: wide graphemes occupy two cells).
+    /// The typing surface — the shared plate-style input row
+    /// (`Window.drawInputRow`, one implementation behind the picker,
+    /// the log and the search): the caret itself is the terminal's
+    /// insert bar (see cursorRenderInfo). The visible window into
+    /// the text follows the shared pure policy (`InputLine`,
+    /// SwimCore — tested, cell-aware: wide graphemes occupy two
+    /// cells).
     private func drawInputLine() {
-        let prompt = activePrompt
-        let text = activeQuery
-        let caret = activeCursorPos
-        drawLine(prompt, row: 0, col: 0, fg: Theme.fg, bg: Theme.bgHighlight, bold: true)
-        let maxInput = max(0, width - prompt.count - 2)
-        let win = InputLine.window(text: text, caret: caret, capacity: maxInput)
-        let displayText = String(text.dropFirst(win.start).prefix(win.visibleCount))
-        drawLine(displayText, row: 0, col: prompt.count, fg: Theme.fg, bg: Theme.bgHighlight)
-        // Fill the whole tail so no stray dark cell trails the text
-        // once the cursor moves away from its end (measured in cells).
-        for i in min(width, max(0, prompt.count + win.visibleCells))..<width {
-            setCell(0, i, Cell.colored(" ", fg: Theme.fgDark, bg: Theme.bgHighlight))
-        }
+        drawInputRow(prompt: activePrompt, text: activeQuery, caret: activeCursorPos)
     }
 
     /// The typing caret is a terminal cursor — the shared insert-mode
     /// bar every typing surface shows. Menu mode owns no typing
     /// surface: no cursor, the renderer falls back to its navigation
-    /// default.
+    /// default. The diff view owns none either (`!showDiff` — this
+    /// window's own guard, the one per-window difference in the
+    /// shared input-row adoption).
     override func cursorRenderInfo() -> CursorRenderInfo? {
         guard visible, focused, mode == .insert, !showDiff else { return nil }
-        let prompt = activePrompt
-        let text = activeQuery
-        let caret = activeCursorPos
-        let maxInput = max(0, width - prompt.count - 2)
-        let win = InputLine.window(text: text, caret: caret, capacity: maxInput)
-        let col = prompt.count + win.caretOffset
-        guard col >= 0, col < width else { return nil }
+        guard let col = inputCaretCol(prompt: activePrompt, text: activeQuery, caret: activeCursorPos) else { return nil }
         return .insertCaret(row: y, col: x + col)
     }
 

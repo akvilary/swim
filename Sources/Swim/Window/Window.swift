@@ -380,6 +380,50 @@ class Window {
         writeString(text, row: row, col: col, fg: fg, bg: bg, bold: bold, reverse: reverse)
     }
 
+    /// One plate-style input row — prompt + the shared `InputLine`
+    /// window of the text + the tail fill, at row 0 in the plate
+    /// colors. THE single implementation of the input row's look:
+    /// the branch picker's filter/name prompt, the git log's
+    /// message/hash query and the search's query (the plain one and
+    /// the advanced wizard's three phases) are the same surface —
+    /// three windows grew byte-identical copies before this existed.
+    /// The drawing and the caret math below share one `InputLine`
+    /// window call, so they can never drift apart; the PROMPT value
+    /// stays the caller's `activePrompt` (one computed constant per
+    /// phase — the sibling windows' idiom) feeding both call sites.
+    /// The terminal's prompt (a moving row, its own colors, no tail
+    /// fill) and the status bar's command line (masked, a fixed
+    /// right block) are deliberately NOT this surface — different
+    /// geometry, different contracts.
+    func drawInputRow(prompt: String, text: String, caret: Int) {
+        drawLine(prompt, row: 0, col: 0, fg: Theme.fg, bg: Theme.bgHighlight, bold: true)
+        let maxInput = max(0, width - prompt.count - 2)
+        let win = InputLine.window(text: text, caret: caret, capacity: maxInput)
+        let displayText = String(text.dropFirst(win.start).prefix(win.visibleCount))
+        drawLine(displayText, row: 0, col: prompt.count, fg: Theme.fg, bg: Theme.bgHighlight)
+        // Fill the whole tail — starting one past the text would leave a
+        // stray dark cell right after the last character once the cursor
+        // moves away from it. Measured in cells (visibleCells),
+        // not characters.
+        for i in min(width, max(0, prompt.count + win.visibleCells))..<width {
+            setCell(0, i, Cell.colored(" ", fg: Theme.fgDark, bg: Theme.bgHighlight))
+        }
+    }
+
+    /// The insert caret's column for the same input row (nil when
+    /// past the window edge) — derived from the SAME `InputLine`
+    /// window as `drawInputRow`, so the drawn text and the rendered
+    /// caret sit on the same cell by construction. The caller owns
+    /// its own guards (visible/focused/mode — e.g. the git log's
+    /// `!showDiff`) and adds the window's `x` to the column.
+    func inputCaretCol(prompt: String, text: String, caret: Int) -> Int? {
+        let maxInput = max(0, width - prompt.count - 2)
+        let win = InputLine.window(text: text, caret: caret, capacity: maxInput)
+        let col = prompt.count + win.caretOffset
+        guard col >= 0, col < width else { return nil }
+        return col
+    }
+
     /// A text run as styled cells — the row builders' half of the
     /// shared paint pipeline (`textCells` to assemble, `drawCells` to
     /// paint): every grapheme takes `displayWidth` cells (CharWidth —
@@ -483,14 +527,28 @@ class Window {
     }
 
     func drawHeader(_ text: String, fg: Color, bg: Color = Theme.bgHighlight, bold: Bool = true) {
+        drawPlateRow(text, row: 0, fg: fg, bg: bg, bold: bold)
+    }
+
+    /// One plate row — text, truncated at the window edge, the tail
+    /// filled with the plate background (starting one past the text
+    /// would leave a stray dark cell once the cursor moves away from
+    /// its end). THE single plate-row painter: `drawHeader` (row 0,
+    /// the headerPlate mechanism — the terminal, the git panel, the
+    /// commit window) and the search bar's two rows are the same
+    /// surface; the search window grew a private row-parameter twin
+    /// before this existed, and the duplication was lamented at its
+    /// birth ("mirrors the base drawHeader's style, which is
+    /// hardwired to row 0").
+    func drawPlateRow(_ text: String, row: Int, fg: Color, bg: Color = Theme.bgHighlight, bold: Bool = true) {
         // The header may be longer than the window (e.g. a long diff path) —
         // truncate instead of building an inverted range.
         let visible = text.prefix(width)
         for (i, c) in visible.enumerated() {
-            setCell(0, i, Cell.colored(c, fg: fg, bg: bg, bold: bold))
+            setCell(row, i, Cell.colored(c, fg: fg, bg: bg, bold: bold))
         }
         for i in visible.count..<width {
-            setCell(0, i, Cell.colored(" ", fg: Theme.fgDark, bg: bg))
+            setCell(row, i, Cell.colored(" ", fg: Theme.fgDark, bg: bg))
         }
     }
 

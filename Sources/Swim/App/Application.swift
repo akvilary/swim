@@ -87,6 +87,13 @@ class Application: WindowDelegate {
     /// together); empty for plain commits.
     private var commitAmendTarget = ""
     private let searchResults = SearchResultsWindow()
+    /// The search space's full-width header — a passive mirror of
+    /// searchResults' input/plate state (the status bar's
+    /// commandSource pattern, its second instance). Never focused
+    /// (Space.focusable filters it); rendered above the static
+    /// tree|preview split (ADR 0004); drives the scan's spinner
+    /// animation (the renderer owns it).
+    private let searchBar = SearchBarWindow()
     private let preview = PreviewWindow()
     private let command = CommandWindow()
     private let terminalWindow = TerminalWindow()
@@ -105,9 +112,11 @@ class Application: WindowDelegate {
         editorSpace.addWindow("statusBar", statusBar)
 
         let searchSpace = Space(id: "search", delegate: self)
+        searchSpace.addWindow("searchBar", searchBar)
         searchSpace.addWindow("searchResults", searchResults)
         searchSpace.addWindow("preview", preview)
         searchSpace.addWindow("statusBar", statusBar)
+        searchBar.source = searchResults
 
         spaces.addSpace(editorSpace)
         spaces.addSpace(searchSpace)
@@ -787,6 +796,16 @@ class Application: WindowDelegate {
         case .ctrlShift("y"):
             copyLastCommitMessageToClipboard()
             return true
+        case .ctrlShift("f"):
+            // The advanced search wizard (query → extensions → case).
+            // Ctrl+Shift+F needs the terminal's key-modifier protocol
+            // to arrive as .ctrlShift (the Ctrl+Shift+Y precedent); a
+            // legacy terminal collapses the byte to Ctrl+F and
+            // toggles the plain search instead — `a` in the search
+            // window's menu is the protocol-free twin, and the README
+            // says so.
+            openSearchSpace(advanced: true)
+            return true
         case .ctrl("f"):
             toggleSearch()
             return true
@@ -1065,16 +1084,43 @@ class Application: WindowDelegate {
             focusStackTop()
             spaces.current.updateFocusStates()
         } else {
-            searchResults.visible = true
-            preview.visible = true
-            switchToSpace("search")
-            let cwd = gitPanel.workingDirectory.isEmpty
-                ? FileManager.default.currentDirectoryPath
-                : gitPanel.workingDirectory
-            searchResults.reopen(workingDirectory: cwd,
-                                 prefillQuery: editor.searchQuery.isEmpty ? nil : editor.searchQuery)
-            focus(searchResults)
+            openSearchSpace(advanced: false)
         }
+    }
+
+    /// The search space's single open path — the plain Ctrl+F
+    /// toggle's open half and the advanced wizard's Ctrl+Shift+F both
+    /// come through here. The maximize preamble mirrors every other
+    /// open/toggle site; the ALREADY-OPEN restart (Ctrl+Shift+F in
+    /// the search space) lays out explicitly when it restored —
+    /// `restoreMaximized` alone flips visibility with stale
+    /// rectangles (recalculateLayout re-expands a maximized window
+    /// only while the state exists), and this path deliberately
+    /// skips `switchToSpace` (already there — no redundant relayout
+    /// when nothing was restored).
+    private func openSearchSpace(advanced: Bool) {
+        var restoredMaximize = false
+        if maximized != nil {
+            restoreMaximized()
+            restoredMaximize = true
+        }
+        searchResults.visible = true
+        preview.visible = true
+        searchBar.visible = true
+        if spaces.current.id != "search" {
+            switchToSpace("search")
+        } else if restoredMaximize {
+            relayout()
+        }
+        let cwd = gitPanel.workingDirectory.isEmpty
+            ? FileManager.default.currentDirectoryPath
+            : gitPanel.workingDirectory
+        searchResults.reopen(workingDirectory: cwd,
+                             prefillQuery: advanced
+                                ? nil
+                                : (editor.searchQuery.isEmpty ? nil : editor.searchQuery),
+                             advanced: advanced)
+        focus(searchResults)
     }
 
     private func toggleTerminal() {
@@ -1157,9 +1203,18 @@ class Application: WindowDelegate {
             relayout()
             return
         }
-        guard let target = spaces.current.focused, target !== statusBar else { return }
+        guard let target = spaces.current.focused,
+              target !== statusBar, target !== searchBar else { return }
         maximized = target
-        maximizeHidden = spaces.current.visibleWindows.filter { $0 !== target && $0 !== statusBar }
+        // The search bar stays visible under maximize — it is the
+        // search chrome's ONLY renderer (the input row, the hint,
+        // the caret, the plate): hiding it would blind insert-mode
+        // typing and drop the caret. It joins the status bar's
+        // chrome exclusion; it can never be the target anyway (a
+        // passive mirror, never focused).
+        maximizeHidden = spaces.current.visibleWindows.filter {
+            $0 !== target && $0 !== statusBar && $0 !== searchBar
+        }
         for window in maximizeHidden {
             window.visible = false
         }
@@ -1222,6 +1277,7 @@ class Application: WindowDelegate {
         gitBranches.resize(x: layout.branches.x, y: layout.branches.y, width: layout.branches.width, height: layout.branches.height)
         gitLog.resize(x: layout.log.x, y: layout.log.y, width: layout.log.width, height: layout.log.height)
         searchResults.resize(x: layout.searchResults.x, y: layout.searchResults.y, width: layout.searchResults.width, height: layout.searchResults.height)
+        searchBar.resize(x: layout.searchBar.x, y: layout.searchBar.y, width: layout.searchBar.width, height: layout.searchBar.height)
         preview.resize(x: layout.preview.x, y: layout.preview.y, width: layout.preview.width, height: layout.preview.height)
         command.resize(x: layout.command.x, y: layout.command.y, width: layout.command.width, height: layout.command.height)
         commitWindow.resize(x: layout.command.x, y: layout.command.y, width: layout.command.width, height: layout.command.height)
@@ -1229,7 +1285,19 @@ class Application: WindowDelegate {
         statusBar.resize(x: layout.status.x, y: layout.status.y, width: layout.status.width, height: layout.status.height)
 
         if let maximized {
-            maximized.resize(x: 0, y: 0, width: terminal.width, height: max(1, terminal.height - 1))
+            // A maximized SEARCH window sits below the search bar —
+            // the identity chain (the maximized window is
+            // searchResults or preview, both below the bar; the bar
+            // is never a maximize target). A dangling `maximized`
+            // across a space switch (Enter on a result while
+            // maximized switches without restoring — benign, re-entry
+            // restores first) keeps its identity and stays invisible
+            // in the other space, so the reserve stays correct and
+            // harmless. Any other maximized window takes the full
+            // screen as before.
+            let topInset = (maximized === searchResults || maximized === preview)
+                ? LayoutManager.searchBarHeight : 0
+            maximized.resize(x: 0, y: topInset, width: terminal.width, height: max(1, terminal.height - 1 - topInset))
         }
     }
 

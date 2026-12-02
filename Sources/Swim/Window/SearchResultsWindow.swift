@@ -1,6 +1,29 @@
 import Foundation
 import SwimCore
 
+/// Which question the advanced search wizard's input row is asking.
+/// Nil (the Optional) — the plain single-line query the window always
+/// had (`i`); a phase — the three-question wizard (`a` / Ctrl+Shift+F):
+/// query → file extensions → case sensitivity, Enter advancing, the
+/// search running only after the last answer. Internal — not the
+/// sibling windows' fileprivate phase enums — so the SwimTests
+/// observe the phase progression directly through @testable.
+enum SearchInputPhase {
+    case query
+    case fileExtension
+    case caseSensitive
+}
+
+/// Project search results: the tree window of the `search` space.
+/// Two input shapes share one insert mode: the PLAIN query (type +
+/// Enter — the search runs immediately, the window's historical
+/// behavior) and the ADVANCED wizard (`a` in menu mode or
+/// Ctrl+Shift+F): three questions — query, file extensions (a
+/// comma list, empty = all), case sensitivity (y/N) — and only the
+/// last answer's Enter starts the search. The input row, its phase
+/// hint and the results plate render in the full-width
+/// SearchBarWindow — a passive mirror of this window's state (ADR
+/// 0004); this window owns the tree and every bit of the logic.
 class SearchResultsWindow: Window {
     override var availableModes: [WindowMode] { [.insert, .menu, .command] }
 
@@ -51,11 +74,12 @@ class SearchResultsWindow: Window {
     /// Reopening the space with state restores the tree in menu mode;
     /// only the session's first open lands in the query input.
     private(set) var hasSessionState: Bool = false
-    /// The last EXECUTED query — what the displayed tree answers to.
-    /// Set by search(); newest-wins guarantees it matches whatever the
-    /// mailbox holds, the same argument that puts the root in the
-    /// payload.
-    private(set) var lastQuery: String = ""
+    /// The last EXECUTED search — query, extension filter and case
+    /// flag; what the displayed tree answers to. Set by search();
+    /// newest-wins guarantees it matches whatever the mailbox holds,
+    /// the same argument that puts the root in the payload. The
+    /// refresh re-searches with it, the plate names it.
+    private(set) var lastSpec = SearchSpec(query: "")
     var workingDirectory: String = ""
     private(set) var isSearching: Bool = false
     private var spinner = Spinner()
@@ -73,16 +97,75 @@ class SearchResultsWindow: Window {
     var inputMode: Bool { mode == .insert }
     private(set) var inputBuffer: String = ""
     private(set) var inputCursorPos: Int = 0
+    /// Which question the advanced wizard is asking (nil — the plain
+    /// query input). Reset by `enterInput` on EVERY entry into insert
+    /// mode and by `restoreMenuView` on every return to the menu, so
+    /// a stale wizard phase cannot leak into a plain query or a
+    /// closed-then-reopened session.
+    private(set) var inputPhase: SearchInputPhase?
+    /// The wizard's stored answers — the query survives into phase 2,
+    /// the parsed extensions into phase 3. Discarded whole by Esc
+    /// (the wizard is strictly forward: no key goes back — a phase's
+    /// Backspace on an empty buffer is a no-op edit, not a step
+    /// back; the user's deliberate trade against the sibling
+    /// windows' per-phase buffers, which exist to RESTORE typing on
+    /// cancel).
+    private var pendingQuery: String = ""
+    private var pendingExts: [String] = []
 
-    func prepareInput(workingDirectory: String) {
+    /// The input row's prompt — ONE constant per input shape (the
+    /// branch picker's and the git log's idiom) so the mirrored
+    /// drawing (the full-width SearchBarWindow) and the caret math
+    /// can never drift apart. Drawn at the BAR's full width, the
+    /// prompts finally have room — the short-prompt compromises of
+    /// the narrow panel died with the bar.
+    var activePrompt: String {
+        switch inputPhase {
+        case nil: return " Search: "
+        case .query: return " Advanced search: "
+        case .fileExtension: return " Extension: "
+        case .caseSensitive: return " Case-sensitive (y/n): "
+        }
+    }
+
+    /// The wizard's phase hint — the bar's row 1 under the question
+    /// that NEEDS one: what the answer looks like, what the empty
+    /// answer means. The first question (the query) carries none —
+    /// it is the search box itself, nothing to explain; the plain
+    /// query keeps its clean one-row input, as it always had.
+    var phaseHint: String {
+        switch inputPhase {
+        case nil, .query: return ""
+        case .fileExtension: return " (comma-separated; empty = all) "
+        case .caseSensitive: return " (n or empty: insensitive) "
+        }
+    }
+
+    func prepareInput(workingDirectory: String, advanced: Bool = false) {
         self.workingDirectory = workingDirectory
+        enterInput(advanced: advanced)
+    }
+
+    /// The single input-state reset — every entry into the window's
+    /// insert mode funnels here (reopen's first-open branch, the
+    /// menu's `i` and `a`): mode, the input shape (nil — plain;
+    /// a phase — the wizard's first question), an empty buffer. One
+    /// site so a future entry point cannot forget the phase and leak
+    /// a stale wizard into a plain query.
+    func enterInput(advanced: Bool) {
         mode = .insert
+        inputPhase = advanced ? .query : nil
         inputBuffer = ""
         inputCursorPos = 0
         dirty = true
     }
 
-    /// Opening the search space. Three honest branches:
+    /// Opening the search space. Honest branches:
+    /// - the advanced wizard was requested (Ctrl+Shift+F) → the
+    ///   input ALWAYS starts at the wizard's first question — an
+    ///   explicit request for a new search outranks session state
+    ///   (the old tree stays behind the input for an Esc cancel; no
+    ///   editor-query prefill — a wizard answer set is typed whole);
     /// - session state (a completed search this app session) → the
     ///   saved tree returns in MENU mode — query in the plate, cursor
     ///   and expansions where they were — after a freshness walk;
@@ -91,29 +174,44 @@ class SearchResultsWindow: Window {
     ///   space-local);
     /// - the session's first open → the query input (the editor's last
     ///   `/` query pre-runs, as it always has).
-    func reopen(workingDirectory: String, prefillQuery: String?) {
+    func reopen(workingDirectory: String, prefillQuery: String?, advanced: Bool = false) {
         self.workingDirectory = workingDirectory
-        if hasSessionState || isSearching {
-            mode = .menu
-            if !isSearching {
-                // The walk is synchronous (microseconds per leaf): the
-                // common no-change case shows the tree instantly; with
-                // changes, the stale tree stays hidden until the
-                // refresh lands — showing it and rebuilding a beat
-                // later would visibly jump the cursor.
-                isRefreshing = refreshStaleFiles()
-            }
-            // The preview follows the restored cursor row (both
-            // windows persisted; this re-binds them explicitly).
-            list.ensureRows()
-            notifyPreviewUpdate()
+        if advanced {
+            prepareInput(workingDirectory: workingDirectory, advanced: true)
+        } else if hasSessionState || isSearching {
+            restoreMenuView()
         } else {
             prepareInput(workingDirectory: workingDirectory)
             if let q = prefillQuery, !q.isEmpty {
-                search(query: q, in: workingDirectory)
+                search(spec: SearchSpec(query: q), in: workingDirectory)
             }
         }
         dirty = true
+    }
+
+    /// The insert→menu return — ONE implementation of the menu
+    /// restore, shared by `reopen`'s session branch and the insert's
+    /// Esc (which ALWAYS comes here — ADR 0003): menu mode, the
+    /// wizard's phase dropped (a stale phase must never leak into a
+    /// later plain query), the synchronous freshness walk over the
+    /// tree's leaves (unchanged files cost microseconds; changed ones
+    /// hide the stale tree until one background refresh lands —
+    /// showing it and rebuilding a beat later would visibly jump the
+    /// cursor), rows ensured, the preview re-bound to the restored
+    /// cursor row. While a scan is in flight there is no tree to walk
+    /// (search() nils the root — the walk's own root guard turns it
+    /// into a no-op) and the scanning plate its result will land into
+    /// is the honest view. A never-searched session (the first open's
+    /// Esc) lands in the EMPTY menu view — the walk no-ops, the
+    /// plate's entry keys lead.
+    private func restoreMenuView() {
+        mode = .menu
+        inputPhase = nil
+        if !isSearching {
+            isRefreshing = refreshStaleFiles()
+        }
+        list.ensureRows()
+        notifyPreviewUpdate()
     }
 
     // MARK: - Per-file freshness
@@ -170,26 +268,24 @@ class SearchResultsWindow: Window {
     private var refreshGenAtStart = 0
 
     private func startRefresh(changedPaths: [String]) {
-        guard let rootPath = list.root?.path, !lastQuery.isEmpty else { return }
+        guard let rootPath = list.root?.path, !lastSpec.query.isEmpty else { return }
         refreshGenAtStart = searchGeneration
-        let query = lastQuery
+        let spec = lastSpec
         let oldResults = results
         let oldStats = fileStats
         let changed = Set(changedPaths)
         refreshTask.start {
             var results = oldResults.filter { !changed.contains($0.filePath) }
             var stats = oldStats
-            let fm = FileManager.default
             for path in changedPaths {
-                if let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-                   let content = String(data: data, encoding: .utf8) {
-                    var found = [SearchResult]()
-                    SearchResultsWindow.searchIn(content: content, filePath: path, query: query, results: &found)
-                    results.append(contentsOf: found)
-                    let attrs = try? fm.attributesOfItem(atPath: path)
-                    stats[path] = Fingerprint(
-                        size: (attrs?[.size] as? NSNumber)?.intValue ?? data.count,
-                        mtime: (attrs?[.modificationDate] as? Date) ?? Date())
+                if let scan = Self.readAndMatch(path: path, spec: spec) {
+                    results.append(contentsOf: scan.matches)
+                    // The refresh path fingerprints every READABLE
+                    // file — the deliberate asymmetry with the scan
+                    // (which records only matched leaves): the walk
+                    // needs the fresh stat whatever the file now
+                    // contains.
+                    stats[path] = scan.fingerprint
                 } else {
                     // Unreadable or deleted — the file's results are
                     // gone; its fingerprint must not linger either.
@@ -198,6 +294,28 @@ class SearchResultsWindow: Window {
             }
             return (root: rootPath, results: results, stats: stats)
         }
+    }
+
+    /// ONE implementation of "read the file, match the spec,
+    /// fingerprint the read" — the scan and the per-file refresh
+    /// closures share it, so the spec's parameters (query, case)
+    /// cannot drift between the path that found a file's matches
+    /// and the path that re-reads it. Nil — unreadable or deleted;
+    /// the two callers own what that means (the scan skips
+    /// silently, the refresh drops the file's old results and
+    /// fingerprint). Static: both call sites are @Sendable
+    /// BackgroundTask closures that must not capture the window.
+    private static func readAndMatch(path: String, spec: SearchSpec) -> (matches: [SearchResult], fingerprint: Fingerprint)? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+              let content = String(data: data, encoding: .utf8) else { return nil }
+        let matches = SearchScan.matches(content: content, filePath: path, spec: spec)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        return (
+            matches,
+            Fingerprint(
+                size: (attrs?[.size] as? NSNumber)?.intValue ?? data.count,
+                mtime: (attrs?[.modificationDate] as? Date) ?? Date())
+        )
     }
 
     /// The refresh landing: an in-place rebuild. The selection is
@@ -289,65 +407,56 @@ class SearchResultsWindow: Window {
 
     override func update() {
         clear()
-
-        drawHeaderPlate()
-
-        // A restore-time refresh hides the body: the stale tree must
-        // not appear for the instant before the fresh one replaces it
-        // (the cursor jump). The plate stays as it was — a transient
-        // `refreshing` label would flicker on a milliseconds refresh.
+        // The input row, the phase hint and the plate render in the
+        // full-width search BAR (the passive mirror) — this window
+        // owns the tree alone. Both body gates stay: insert hides the
+        // tree (nothing to browse while typing), a restore-time
+        // refresh hides the STALE tree until the fresh one lands —
+        // showing it and rebuilding a beat later would visibly jump
+        // the cursor (the plate keeps its last count through the
+        // gap; a transient `refreshing` label would flicker on a
+        // milliseconds refresh).
         if !inputMode && !isRefreshing {
             drawResults()
         }
     }
 
-    private func drawHeaderPlate() {
-        if inputMode {
-            let prompt = " Search: "
-            drawLine(prompt, row: 0, col: 0, fg: Theme.fg, bg: Theme.bgHighlight, bold: true)
-            let maxInput = width - prompt.count - 2
-            let win = InputLine.window(text: inputBuffer, caret: inputCursorPos, capacity: max(0, maxInput))
-            let displayText = String(inputBuffer.dropFirst(win.start).prefix(win.visibleCount))
-            drawLine(displayText, row: 0, col: prompt.count, fg: Theme.fg, bg: Theme.bgHighlight)
-            // Fill the whole tail — starting one past the text would leave a
-            // stray dark cell right after the last character once the
-            // cursor moves away from it. Measured in cells (visibleCells),
-            // not characters.
-            for i in min(width, max(0, prompt.count + win.visibleCells))..<width {
-                setCell(0, i, Cell.colored(" ", fg: Theme.fgDark, bg: Theme.bgHighlight))
-            }
-        } else {
-            // The two-row plate: the query on row 0, the count and
-            // the one non-obvious key on row 1 (the git panel's
-            // `key: action` idiom). A narrow panel truncates the
-            // tail; the count leads row 1, the query leads row 0.
-            let queryLine = lastQuery.isEmpty ? " Search " : " Search \"\(lastQuery)\""
-            drawPlateLine(queryLine, row: 0)
-            if isSearching {
-                // The spinner replaces the old "scanning..." dots —
-                // the git pull/push look (the shared Spinner, the
-                // same frames every wait animates).
-                drawPlateLine(" \(spinner.glyph) scanning ", row: 1)
-            } else {
-                drawPlateLine(" \(results.count) matches (i: new search) ", row: 1)
-            }
-        }
+    /// The plate's row 0 — the query line naming the executed spec,
+    /// rendered by the search bar at full width: the extension filter
+    /// when set, and the case flag ALWAYS — `[sensitive]` or
+    /// `[insensitive]`, so the plate always tells the register story.
+    var plateQueryLine: String {
+        lastSpec.query.isEmpty ? " Search " : " Search \"\(lastSpec.query)\"\(specSuffix)"
     }
 
-    /// One plate row in the base drawHeader's style (that one is
-    /// hardwired to row 0; the plate here spans two).
-    private func drawPlateLine(_ text: String, row: Int) {
-        let visible = text.prefix(width)
-        for (i, c) in visible.enumerated() {
-            setCell(row, i, Cell.colored(c, fg: Theme.fg, bg: Theme.bgHighlight, bold: true))
+    /// The plate's row 1 — the scan's spinner while running, else
+    /// the count with the entry keys; the never-searched session
+    /// (the first open's Esc) shows the keys alone — a count would
+    /// lie that a search had run.
+    var plateCountLine: String {
+        if isSearching {
+            return " \(spinner.glyph) scanning "
         }
-        for i in visible.count..<width {
-            setCell(row, i, Cell.colored(" ", fg: Theme.fgDark, bg: Theme.bgHighlight))
+        if hasSessionState {
+            return " \(results.count) matches (i/a: search/advanced) "
         }
+        return " (i/a: search/advanced) "
+    }
+
+    /// The plate's naming of the executed spec: the extension filter
+    /// (each entry with its star, only when one was asked) and the
+    /// case flag — always ONE of `[sensitive]`/`[insensitive]`.
+    private var specSuffix: String {
+        var parts: [String] = []
+        if !lastSpec.fileExtensions.isEmpty {
+            parts.append(lastSpec.fileExtensions.map { "*.\($0)" }.joined(separator: ","))
+        }
+        parts.append(lastSpec.caseSensitive ? "[sensitive]" : "[insensitive]")
+        return " " + parts.joined(separator: " ")
     }
 
     private func drawResults() {
-        drawTreeListRows(list: list, contentTop: plateRowCount, rowCells: resultRowCells(_:isSelected:))
+        drawTreeListRows(list: list, contentTop: 0, rowCells: resultRowCells(_:isSelected:))
     }
 
     /// Left/Right: the shared horizontal shift, clamped by the widest
@@ -425,10 +534,10 @@ class SearchResultsWindow: Window {
         }
     }
 
-    func search(query: String, in directory: String) {
-        guard !query.isEmpty else { return }
+    func search(spec: SearchSpec, in directory: String) {
+        guard !spec.query.isEmpty else { return }
         workingDirectory = directory
-        lastQuery = query
+        lastSpec = spec
         // A new query invalidates the session state; pollSearch re-arms
         // the flag when this search's result lands. The epoch bump also
         // invalidates any refresh still in flight (see pollRefresh).
@@ -443,7 +552,7 @@ class SearchResultsWindow: Window {
         dirty = true
 
         let dir = directory
-        searchTask.start { [dir] in
+        searchTask.start { [dir, spec] in
             var found = [SearchResult]()
             var stats = [String: Fingerprint]()
             let fm = FileManager.default
@@ -459,19 +568,27 @@ class SearchResultsWindow: Window {
                     continue
                 }
                 let ext = (relPath as NSString).pathExtension
+                // The extension filter runs BEFORE the file is read —
+                // the cheapest possible cut (an untitled file never
+                // costs a disk read). Case-insensitive on both sides:
+                // the entries were lowercased at parse, the file's own
+                // extension is lowercased here — "Swift" finds ".swift".
+                if !spec.fileExtensions.isEmpty
+                    && !spec.fileExtensions.contains(ext.lowercased()) {
+                    continue
+                }
                 let binaryExts: Set<String> = ["png", "jpg", "jpeg", "gif", "pdf", "zip", "gz", "o", "so", "dylib", "a"]
                 if binaryExts.contains(ext) { continue }
-                if let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath), options: .mappedIfSafe),
-                   let content = String(data: data, encoding: .utf8) {
+                if let scan = Self.readAndMatch(path: fullPath, spec: spec) {
                     let before = found.count
-                    SearchResultsWindow.searchIn(content: content, filePath: fullPath, query: query, results: &found)
+                    found.append(contentsOf: scan.matches)
                     if found.count > before {
                         // Fingerprint the files the session actually
-                        // tracks — the matched leaves.
-                        let attrs = try? fm.attributesOfItem(atPath: fullPath)
-                        stats[fullPath] = Fingerprint(
-                            size: (attrs?[.size] as? NSNumber)?.intValue ?? data.count,
-                            mtime: (attrs?[.modificationDate] as? Date) ?? Date())
+                        // tracks — the matched leaves. The gate stays
+                        // HERE on purpose (the refresh path records
+                        // every readable file): the scan's stats must
+                        // not grow with the whole repository.
+                        stats[fullPath] = scan.fingerprint
                     }
                 }
             }
@@ -491,31 +608,11 @@ class SearchResultsWindow: Window {
         hasSessionState = true
     }
 
-    private static func searchIn(content: String, filePath: String, query: String, results: inout [SearchResult]) {
-        let lines = content.components(separatedBy: "\n")
-        for (idx, line) in lines.enumerated() {
-            if let range = line.range(of: query, options: .caseInsensitive) {
-                results.append(SearchResult(
-                    filePath: filePath, lineNumber: idx + 1, lineContent: line,
-                    matchStart: line.distance(from: line.startIndex, to: range.lowerBound),
-                    matchLength: line.distance(from: range.lowerBound, to: range.upperBound)
-                ))
-            }
-        }
-    }
-
-    /// The query-input caret is a terminal cursor — the shared
-    /// insert-mode bar every typing surface shows (see
-    /// CursorRenderInfo.insertCaret), not a faked inverted cell.
-    override func cursorRenderInfo() -> CursorRenderInfo? {
-        guard visible, focused, inputMode else { return nil }
-        let prompt = " Search: ".count
-        let maxInput = max(0, width - prompt - 2)
-        let win = InputLine.window(text: inputBuffer, caret: inputCursorPos, capacity: maxInput)
-        let col = prompt + win.caretOffset
-        guard col >= 0, col < width else { return nil }
-        return .insertCaret(row: y, col: x + col)
-    }
+    /// The insert caret of the query input is owned by the search
+    /// BAR (the passive mirror) — it renders the input row at the
+    /// full width, so the caret is computed there (this window's
+    /// override is gone; while it takes input, the bar's is the only
+    /// non-nil cursor in the space).
 
     override func handleKey(_ key: Key) -> Bool {
         if inputMode {
@@ -542,27 +639,40 @@ class SearchResultsWindow: Window {
             // line (the vim insert idiom). The branch picker's `i`
             // keeps its filter; a search query is a fresh search, not
             // a view tweak — the deliberate difference.
-            mode = .insert
-            inputBuffer = ""
-            inputCursorPos = 0
-            dirty = true
+            enterInput(advanced: false)
+        case .char("a"):
+            // `a` — the advanced wizard: query → file extensions →
+            // case, the search running only after the last answer
+            // (Ctrl+Shift+F lands here too — this key is its
+            // protocol-free twin, working in any terminal). The
+            // plate's row 1 names both keys.
+            enterInput(advanced: true)
         default: return false
         }
         return true
     }
 
+    /// The insert mode's keys — the plain query and the wizard's
+    /// phases share the single-line editor (`applyLineEdit`): every
+    /// typing key lands here, nothing re-runs while typing, the
+    /// phase's Enter advances or submits.
     private func handleInputKey(_ key: Key) -> Bool {
         switch key {
         case .escape:
-            return false
-        case .enter:
-            guard !inputBuffer.isEmpty else { return true }
-            mode = .menu
-            let cwd = workingDirectory.isEmpty
-                ? FileManager.default.currentDirectoryPath
-                : workingDirectory
-            search(query: inputBuffer, in: cwd)
+            // Esc backs out ONE level: insert → menu — ALWAYS, the
+            // window never closes from the input (ADR 0003: the
+            // picker's and the log's grammar, one law for all three
+            // input-surface windows). A never-searched session lands
+            // in the EMPTY menu view — the plate's keys lead — so the
+            // first open's input is no dead end for reaching the
+            // wizard where the terminal claims Ctrl+Shift+F for
+            // itself (Ghostty): Esc, then `a`. The typed draft is
+            // discarded either way.
+            restoreMenuView()
             dirty = true
+            return true
+        case .enter:
+            return handleInputEnter()
         default:
             // The shared single-line editor (see Window.applyLineEdit):
             // every typing key lands here. Nothing re-runs while typing
@@ -572,6 +682,73 @@ class SearchResultsWindow: Window {
             }
         }
         return true
+    }
+
+    /// Enter in the input — the plain flow's immediate search, or the
+    /// wizard's advance/submit.
+    private func handleInputEnter() -> Bool {
+        switch inputPhase {
+        case nil:
+            // The plain flow: the query runs the search immediately —
+            // the behavior the window always had. An empty query has
+            // nothing to search — the input stays.
+            guard !inputBuffer.isEmpty else { return true }
+            submitSpec(SearchSpec(query: inputBuffer))
+        case .query:
+            // The wizard's first question: an empty query has nothing
+            // to search — the phase stays (the plain flow's guard).
+            guard !inputBuffer.isEmpty else { return true }
+            pendingQuery = inputBuffer
+            advancePhase(to: .fileExtension)
+        case .fileExtension:
+            // The empty answer IS an answer — no filter, all
+            // extensions (the hint row says so while typing).
+            pendingExts = SearchSpec.parseExtensions(inputBuffer)
+            advancePhase(to: .caseSensitive)
+        case .caseSensitive:
+            // The last question — only now does the search run.
+            submitSpec(SearchSpec(
+                query: pendingQuery,
+                fileExtensions: pendingExts,
+                caseSensitive: Self.answerIsYes(inputBuffer)))
+        }
+        return true
+    }
+
+    /// The wizard's phase advance: the answer is stored by the
+    /// caller, the buffer starts the next question empty. Strictly
+    /// forward — no key goes back (the deliberate trade against the
+    /// sibling windows' cancel-restoring per-phase buffers).
+    private func advancePhase(to phase: SearchInputPhase) {
+        inputPhase = phase
+        inputBuffer = ""
+        inputCursorPos = 0
+        dirty = true
+    }
+
+    /// The submission funnel — the plain flow's Enter and the
+    /// wizard's last answer both run the search through here: menu
+    /// mode (the scanning plate is the view), the phase dropped, the
+    /// same cwd rule the plain flow always used.
+    private func submitSpec(_ spec: SearchSpec) {
+        mode = .menu
+        inputPhase = nil
+        let cwd = workingDirectory.isEmpty
+            ? FileManager.default.currentDirectoryPath
+            : workingDirectory
+        search(spec: spec, in: cwd)
+        dirty = true
+    }
+
+    /// The case question's answer: the first character of the
+    /// trimmed buffer is a latin y/Y — multi-char answers (yy, yes)
+    /// read as yes; the empty buffer, `n`, and anything else (the
+    /// Cyrillic homoglyph included) read as no, the default. The
+    /// prompt names the latin key and the input echoes, so a
+    /// wrong-layout press is visible and fixable.
+    private static func answerIsYes(_ answer: String) -> Bool {
+        let trimmed = answer.trimmingCharacters(in: .whitespaces)
+        return trimmed.first == "y" || trimmed.first == "Y"
     }
 
     /// Enter — the explorer's mechanic (the shared TreeListController
@@ -647,25 +824,24 @@ class SearchResultsWindow: Window {
         }
     }
 
-    /// Rows the plate occupies above the tree — the one constant every
-    /// height computation in the window shares.
-    private var plateRowCount: Int { 2 }
-
-    /// Content rows below the plate — the geometry handed to the
-    /// shared list controller.
-    private var treeVisibleCount: Int { max(0, height - plateRowCount) }
+    /// Content rows — the geometry handed to the shared list
+    /// controller (the plate rows live in the full-width search bar,
+    /// not in this window's rect).
+    private var treeVisibleCount: Int { max(0, height) }
 }
 
 extension SearchResultsWindow: TreeListWindow {
     var treeList: TreeListController { list }
 }
 
-extension SearchResultsWindow: SpinnerWindow {
-    // The scan animates the plate's spinner (the git pull/push
-    // look); the tick's other half is the idle-loop keep-alive — it
-    // keeps the anyDirty block consuming landed scan results while
-    // the user types nothing.
-    var spinnerActive: Bool { visible && isSearching }
+extension SearchResultsWindow {
+    /// Advances the scan's spinner — driven by the search BAR's
+    /// SpinnerWindow conformance (the renderer owns the animation:
+    /// this window may be hidden — a preview maximize — while the
+    /// bar still shows the glyph, so its own conformance is gone).
+    /// The tick's other half is the idle-loop keep-alive — the
+    /// anyDirty block it feeds keeps consuming landed scan results
+    /// while the user types nothing.
     func tickSpinner() {
         spinner.tick()
         dirty = true

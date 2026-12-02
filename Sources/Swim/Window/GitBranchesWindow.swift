@@ -217,29 +217,20 @@ class GitBranchesWindow: Window {
         drawBranchList()
     }
 
-    /// The typing surface — the search window's input row: prompt +
-    /// query in the plate colors; the caret itself is the terminal's
-    /// insert bar (see cursorRenderInfo), not a faked inverted cell.
-    /// The visible window into the text follows the shared pure
-    /// policy (`InputLine`, SwimCore — tested, cell-aware: wide
-    /// graphemes occupy two cells), shared with the caret math below.
+    /// The typing surface — the shared plate-style input row
+    /// (`Window.drawInputRow`, one implementation behind the picker,
+    /// the git log and the search): the caret itself is the
+    /// terminal's insert bar (see cursorRenderInfo), not a faked
+    /// inverted cell. The visible window into the text follows the
+    /// shared pure policy (`InputLine`, SwimCore — tested,
+    /// cell-aware: wide graphemes occupy two cells), shared with the
+    /// caret math below.
     private func drawFilterLine() {
-        let prompt = activePrompt
         let nameInput = namePhase != nil
-        let text = nameInput ? nameBuffer : filterBuffer
-        let caret = nameInput ? nameCursorPos : filterCursorPos
-        drawLine(prompt, row: 0, col: 0, fg: Theme.fg, bg: Theme.bgHighlight, bold: true)
-        let maxInput = max(0, width - prompt.count - 2)
-        let win = InputLine.window(text: text, caret: caret, capacity: maxInput)
-        let displayText = String(text.dropFirst(win.start).prefix(win.visibleCount))
-        drawLine(displayText, row: 0, col: prompt.count, fg: Theme.fg, bg: Theme.bgHighlight)
-        // Fill the whole tail — starting one past the text would leave a
-        // stray dark cell right after the last character once the
-        // cursor moves away from it. Measured in cells (visibleCells),
-        // not characters.
-        for i in min(width, max(0, prompt.count + win.visibleCells))..<width {
-            setCell(0, i, Cell.colored(" ", fg: Theme.fgDark, bg: Theme.bgHighlight))
-        }
+        drawInputRow(
+            prompt: activePrompt,
+            text: nameInput ? nameBuffer : filterBuffer,
+            caret: nameInput ? nameCursorPos : filterCursorPos)
     }
 
     /// The typing caret is a terminal cursor — the shared insert-mode
@@ -248,14 +239,11 @@ class GitBranchesWindow: Window {
     /// default.
     override func cursorRenderInfo() -> CursorRenderInfo? {
         guard visible, focused, mode == .insert else { return nil }
-        let prompt = activePrompt
         let nameInput = namePhase != nil
-        let text = nameInput ? nameBuffer : filterBuffer
-        let caret = nameInput ? nameCursorPos : filterCursorPos
-        let maxInput = max(0, width - prompt.count - 2)
-        let win = InputLine.window(text: text, caret: caret, capacity: maxInput)
-        let col = prompt.count + win.caretOffset
-        guard col >= 0, col < width else { return nil }
+        guard let col = inputCaretCol(
+            prompt: activePrompt,
+            text: nameInput ? nameBuffer : filterBuffer,
+            caret: nameInput ? nameCursorPos : filterCursorPos) else { return nil }
         return .insertCaret(row: y, col: x + col)
     }
 

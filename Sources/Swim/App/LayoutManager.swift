@@ -1,6 +1,6 @@
 import Foundation
 
-struct WindowLayout {
+struct WindowLayout: Equatable {
     let x: Int
     let y: Int
     let width: Int
@@ -20,6 +20,14 @@ enum HalfScreenWindow {
 }
 
 struct LayoutManager {
+    /// The search space's header strip height — the full-width
+    /// SearchBarWindow's rows (the input row + hint while typing,
+    /// the two-row plate while browsing). Owned HERE, beside the
+    /// other layout floors, so the geometry authority stays free of
+    /// window types; Application's maximize branch reads it to
+    /// reserve the bar's rows under a maximized search window.
+    static let searchBarHeight = 2
+
     static func calculate(
         terminalWidth: Int,
         terminalHeight: Int,
@@ -33,7 +41,7 @@ struct LayoutManager {
         showTerminal: Bool,
         showTabBar: Bool = false,
         halfScreen: HalfScreenWindow = .none
-    ) -> (explorer: WindowLayout, editor: WindowLayout, tabbar: WindowLayout, git: WindowLayout, branches: WindowLayout, log: WindowLayout, searchResults: WindowLayout, preview: WindowLayout, command: WindowLayout, terminal: WindowLayout, status: WindowLayout) {
+    ) -> (explorer: WindowLayout, editor: WindowLayout, tabbar: WindowLayout, git: WindowLayout, branches: WindowLayout, log: WindowLayout, searchBar: WindowLayout, searchResults: WindowLayout, preview: WindowLayout, command: WindowLayout, terminal: WindowLayout, status: WindowLayout) {
         let w = max(10, terminalWidth)
         let h = max(5, terminalHeight)
         let statusH = 1
@@ -43,10 +51,16 @@ struct LayoutManager {
             var resultsW = max(30, min(w / 3, w - 30))
             if halfScreen == .searchResults { resultsW = max(20, w / 2) }
             if halfScreen == .preview { resultsW = min(w - 20, w / 2) }
-            let searchResults = WindowLayout(x: 0, y: 0, width: resultsW, height: h - statusH)
-            let preview = WindowLayout(x: resultsW, y: 0, width: w - resultsW, height: h - statusH)
+            // The static search header (ADR 0004): the full-width bar
+            // owns rows 0-1 in BOTH input and menu modes — the input
+            // line and the phase hint while typing, the two-row plate
+            // while browsing; the tree|preview split below it never
+            // moves (no relayout on mode transitions).
+            let searchBar = WindowLayout(x: 0, y: 0, width: w, height: searchBarHeight)
+            let searchResults = WindowLayout(x: 0, y: searchBarHeight, width: resultsW, height: h - searchBarHeight - statusH)
+            let preview = WindowLayout(x: resultsW, y: searchBarHeight, width: w - resultsW, height: h - searchBarHeight - statusH)
             let status = WindowLayout(x: 0, y: h - statusH, width: w, height: statusH)
-            return (zero, zero, zero, zero, zero, zero, searchResults, preview, zero, zero, status)
+            return (zero, zero, zero, zero, zero, zero, searchBar, searchResults, preview, zero, zero, status)
         }
 
         var editorX = 0
@@ -138,6 +152,6 @@ struct LayoutManager {
 
         let status = WindowLayout(x: 0, y: h - statusH, width: w, height: statusH)
 
-        return (explorer, editor, tabbar, git, branches, log, zero, zero, command, terminal, status)
+        return (explorer, editor, tabbar, git, branches, log, zero, zero, zero, command, terminal, status)
     }
 }

@@ -42,8 +42,21 @@ class Space {
     }
 
     func update() {
+        // Two passes — every window's poll runs before any window's
+        // update: a landing consumed by one window's poll is then
+        // visible to every window's update in the SAME pass (the
+        // search bar mirrors the search window's state; a one-pass
+        // interleave would let the bar read pre-poll state whenever
+        // dictionary order puts it first). The invariant has one
+        // documented exception: `requestRender()` (the delegate
+        // funnel) runs a NESTED update pass from inside a poll —
+        // landings repaint through it before this pass's renders
+        // ship, and the nested pass inherits this split, so the
+        // exception is harmless.
         for window in windows.values {
             window.poll()
+        }
+        for window in windows.values {
             // A zero-area window is squeezed out of the layout — it has
             // nothing to draw; its render math (content rows) must never
             // run. Polling continues: background tasks don't depend on
@@ -57,8 +70,14 @@ class Space {
     func focusable() -> [Window] {
         // A window with zero rows or zero columns is squeezed out of
         // the layout (the panels took its space) — it renders nothing,
-        // so focusing it would send keys into the void.
-        visibleWindows.filter { !($0 is StatusBarWindow) && !($0 is TabBarWindow) && $0.height > 0 && $0.width > 0 }
+        // so focusing it would send keys into the void. The status
+        // bar, the tab bar and the search bar are chrome surfaces —
+        // never focused: the search bar is a passive MIRROR (keys
+        // belong to the search window it projects).
+        visibleWindows.filter {
+            !($0 is StatusBarWindow) && !($0 is TabBarWindow) && !($0 is SearchBarWindow)
+                && $0.height > 0 && $0.width > 0
+        }
     }
 }
 
