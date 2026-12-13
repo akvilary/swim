@@ -9,6 +9,14 @@ private func stall(_ seconds: Double) {
     _ = DispatchSemaphore(value: 0).wait(timeout: .now() + seconds)
 }
 
+/// Blocks the calling thread until the gate is signalled. A synchronous
+/// function like `stall`, for the same reason: macOS refuses a blocking
+/// wait written DIRECTLY inside async work ("unavailable from
+/// asynchronous contexts") — Linux compiles it, so only a Mac sees it.
+private func held(by gate: DispatchSemaphore) {
+    gate.wait()
+}
+
 /// Contracts of `BackgroundTask`'s restart semantics, now that its result
 /// arrives as an event on the main actor. Slow work stands in for git; only
 /// the ordering between separate `start` calls is asserted (one request in
@@ -92,7 +100,7 @@ private func stall(_ seconds: Double) {
         let gate = DispatchSemaphore(value: 0)
         let landing = Landing<String>()
         let task = BackgroundTask<String>()
-        task.start({ gate.wait(); return "released" }, delivering: { landing.deliver($0) })
+        task.start({ held(by: gate); return "released" }, delivering: { landing.deliver($0) })
         _ = Task { @MainActor in gate.signal() }
         let landed = await eventually { landing.values == ["released"] }
         #expect(landed)
