@@ -219,6 +219,19 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
             return
         }
 
+        // The input is read from here on — BEFORE the boot, though no key
+        // is handled before the first frame. The boot waits on children
+        // and may take seconds (the first launch on a Mac: six, while its
+        // git shim ran xcodebuild). Keys typed meanwhile would sit in the
+        // terminal's buffer and reach the parser back to back, with no
+        // gap between them — and an Escape followed within 5 ms is not
+        // an Escape (see Key.parse): `Esc : q a ! Enter` typed during the
+        // boot came out as one unknown key and `a!` + a split line in the
+        // buffer (probed with a slowed git). Read as they arrive, the
+        // keys keep their gaps and queue for the keys job, which takes
+        // them in order once the editor is up.
+        let keys = InputReader.start()
+
         // Boot work waits on children (see boot): during those waits
         // results may land, and none of them may paint — requestRender
         // holds until the first frame is out.
@@ -253,7 +266,7 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
         // no job at all. Whichever job ends first (a quit, a termination
         // signal, end of input) cancels the others.
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { await self.consumeKeys() }
+            group.addTask { await self.consumeKeys(keys) }
             group.addTask { await self.consumeResizes() }
             group.addTask { await self.consumeTerminationSignals() }
             await group.next()
@@ -272,11 +285,12 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
         terminal.restore()
     }
 
-    /// The keys job: every key the input thread hands over, handled to
-    /// completion and in order. Returns when the input ends or `running`
-    /// is cleared by a key command (a quit).
-    private func consumeKeys() async {
-        for await key in InputReader.start() {
+    /// The keys job: every key the input thread handed over, handled to
+    /// completion and in order (the thread started before the boot — see
+    /// run). Returns when the input ends or `running` is cleared by a key
+    /// command (a quit).
+    private func consumeKeys(_ keys: AsyncStream<Key>) async {
+        for await key in keys {
             // Focus events are not keys in the vim-grammar
             // sense: they are intercepted before any routing, so
             // pending normal-mode sequences survive a window

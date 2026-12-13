@@ -277,7 +277,7 @@ Sources/Swim/
 Package.resolved             # The two dependencies, pinned
 scripts/verify/              # End-to-end checks on a real pty (python3, stdlib only)
 ├── gd_matrix.py             # A late `gd` answer: 17 scenarios, real binary, fake language server
-└── ui_matrix.py             # What the user sees under real keys: 41 scenarios (resize, SIGTERM, results without a key, ordering under real timing…)
+└── ui_matrix.py             # What the user sees under real keys: 42 scenarios (resize, SIGTERM, results without a key, ordering under real timing, keys typed during the boot…)
 ```
 
 ## License

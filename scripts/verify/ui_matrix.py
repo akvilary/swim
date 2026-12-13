@@ -59,7 +59,8 @@ def scenario(name, *, args=("a.go",), lsp=False, env=None, setup=None, quit=True
     """Registers `build(proj) -> (script, check)`: the keys after the settle
     delay (`:qa!` is appended by the runner unless `quit` is False — for a
     scenario that must see the editor leave by itself) and
-    `check(result) -> (ok, why)`."""
+    `check(result) -> (ok, why)`. A `setup` may return environment for the
+    editor of its own."""
     def register(build):
         SCENARIOS.append({"name": name, "build": build, "args": args, "lsp": lsp,
                           "env": env or {}, "setup": setup, "quit": quit})
@@ -114,6 +115,46 @@ def burst(proj):
         if not result["frames"][-1].status.startswith("NORMAL"):
             return False, "the burst's Escape did not land: %r" % result["frames"][-1].status[:40]
         return True, "the whole burst landed, ending in normal mode"
+    return script, check
+
+
+def with_boot_stall(proj):
+    """A FIFO for git's global config: every git of the root listing blocks
+    on its open, and the boot — the listing — waits on that child until the
+    scenario lets it go."""
+    config = os.path.join(proj, "gitconfig")
+    os.mkfifo(config)
+    return {"GIT_CONFIG_GLOBAL": config}
+
+
+@scenario("keys-typed-during-boot", setup=with_boot_stall, quit=False)
+def keys_during_boot(proj):
+    """Escape, then `:qa!` — typed while the editor is still booting. Typed
+    0.4 s apart they are two keys. Left in the terminal's buffer until the
+    boot ends, they reached the parser back to back: one unknown sequence
+    where the Escape and the `:` were, and `qa!` landed in the buffer as
+    an append and a split line."""
+    config = os.path.join(proj, "gitconfig")
+
+    def let_boot_finish():
+        try:
+            # Non-blocking: where no git is parked there is nothing to let through.
+            os.close(os.open(config, os.O_WRONLY | os.O_NONBLOCK))   # the parked git reads EOF
+        except OSError:
+            pass
+        os.remove(config)                 # whatever git starts from now on reads a file, not a pipe
+        write(config, "")
+
+    def script(proj):
+        return [key(ESC), sleep(0.4), typed(":qa!"), key(b"\r"), sleep(0.3),
+                run(let_boot_finish), sleep(1.5)]
+
+    def check(result):
+        if first(result["frames"], lambda f: f.status.startswith("INSERT")) is not None:
+            return False, "keys typed during the boot were read as editing keys"
+        if first(result["frames"], lambda f: f.status.startswith("COMMAND") and ":qa!" in f.status) is None:
+            return False, "the command typed during the boot never reached the command line whole"
+        return True, "typed during the boot: the command line got `:qa!` whole, and the editor left"
     return script, check
 
 
@@ -1034,11 +1075,14 @@ def quit_during_terminal_command(proj):
 
 def run_one(binary, base, fake_bin, index, item):
     proj = gd.fresh_project(base, index)
-    if item["setup"]:
-        item["setup"](proj)
+    # A setup may also hand the editor environment of its own.
+    given = item["setup"](proj) if item["setup"] else None
     script_of, check = item["build"](proj)
-    env = gd.fake_env(proj, fake_bin, **item["env"]) if item["lsp"] else None
-    result = gd.run_editor(binary, item["args"], proj, script_of(proj), env, quit=item["quit"])
+    env = dict(item["env"])
+    env.update(given or {})
+    if item["lsp"]:
+        env = gd.fake_env(proj, fake_bin, **env)
+    result = gd.run_editor(binary, item["args"], proj, script_of(proj), env or None, quit=item["quit"])
     result["log"] = gd.read_log(proj)
     result["name"] = item["name"]
     if not result["clean"]:
