@@ -104,7 +104,15 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
         let argument = filePath.map { UserHome.expandTilde($0) }
         let argumentIsDirectory = argument.map(PathResolver.isDirectory) ?? false
 
-        var startDir = FileManager.default.currentDirectoryPath
+        // The root is spelled the way every path under it is spelled —
+        // through the one normalizer. The working directory arrives
+        // PHYSICAL (getcwd: /private/var/… on a Mac, where /var is a
+        // symlink); a file opened in it arrives standardized (/var/… —
+        // Foundation drops the `/private`), and a reveal compares the two
+        // as strings: spelled unlike its files, the root refused every
+        // reveal as outside the tree (probed on a Mac: `swim nested/x.txt`
+        // never expanded `nested`).
+        var startDir = PathResolver.normalize(FileManager.default.currentDirectoryPath)
         if let path = argument, argumentIsDirectory {
             // The CLI argument may be relative (`swim .`); the LSP root and
             // explorer paths must be absolute.
