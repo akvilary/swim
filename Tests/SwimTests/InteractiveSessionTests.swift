@@ -41,7 +41,7 @@ struct InteractiveSessionTests {
             _ = try w.tabs.open(path: link)
             #expect(w.hasInteractiveSession == false)
             try "arrived".write(toFile: target, atomically: true, encoding: .utf8)
-            _ = w.executeCommand("w")
+            w.write()                    // the write `:w` asks the application for
             #expect(w.hasInteractiveSession)
 
             // The skip is what protects the session: with it nothing moves…

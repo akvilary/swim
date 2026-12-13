@@ -109,7 +109,11 @@ class Window {
             // Exit before executing: a command like `:q` closes this very
             // window and must not leave it in command mode.
             exitCommandMode()
-            executeCommand(cmd)
+            // An empty line does nothing. A command nobody knows is said
+            // aloud, as vim does (E492) — never dropped in silence.
+            if !cmd.isEmpty, !executeCommand(cmd) {
+                delegate?.reportError("Not an editor command: \(cmd)")
+            }
         case .left:
             if commandCursorPos > 0 { commandCursorPos -= 1 }
         case .right:
@@ -279,19 +283,35 @@ class Window {
     /// submit work unchanged); only the status-bar rendering masks.
     func masksCommandLine() -> Bool { false }
 
-    /// Executes a command typed in this window's command line. The base
-    /// implementation covers the window-management commands shared by
-    /// every window; editors override it to add file commands.
+    /// Executes a command typed in this window's command line, in the
+    /// order every command line goes through:
+    ///
+    /// 1. the write-and-quit family (`:q`, `:wqa`, …) — every window's,
+    ///    parsed once (`WriteQuit.parse`) and executed by the application;
+    /// 2. the application's two windows by name (`:terminal`, `:log`);
+    /// 3. the rest goes to the editor: a file's commands (`:e`, `:s`,
+    ///    `:N`, `/`) act on the editor's tab from whichever window they
+    ///    were typed, as in vim.
+    ///
+    /// False when nobody knows the command — the caller says so (the
+    /// base `Enter` handler). A window with commands of its own
+    /// (the explorer's `create`, the commit editor's `:w`) tries them
+    /// before coming here.
     @discardableResult
     func executeCommand(_ cmd: String) -> Bool {
-        switch cmd {
-        case "q", "quit", "bd", "q!", "quit!", "forcequit", "bd!",
-             "qa", "qa!", "terminal", "term", "sh", "log":
-            delegate?.handleEditorCommand(cmd)
+        if let command = WriteQuit.parse(cmd) {
+            delegate?.handleEditorCommand(command)
             return true
-        default:
-            return false
         }
+        switch cmd {
+        case "terminal", "term", "sh":
+            delegate?.openTerminal()
+        case "log":
+            delegate?.openGitLog()
+        default:
+            return delegate?.executeEditorCommand(cmd) ?? false
+        }
+        return true
     }
 
     init(x: Int = 0, y: Int = 0, width: Int = 0, height: Int = 0) {

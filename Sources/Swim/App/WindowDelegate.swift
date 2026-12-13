@@ -1,10 +1,25 @@
 import Foundation
+import SwimCore
 
 @MainActor
 protocol WindowDelegate: AnyObject {
     func openFile(_ path: String)
     func openFileAtLine(_ path: String, line: Int)
-    func handleEditorCommand(_ cmd: String)
+    /// A command of the write-and-quit family typed on the command line
+    /// (`:q`, `:wq`, `:wqa`, … — spelled the way vim spells them,
+    /// `WriteQuit`). Every window can type it; the application executes
+    /// it: closes the focused window, writes the editor's tab and closes
+    /// it, quits.
+    func handleEditorCommand(_ cmd: WriteQuit)
+    /// `:terminal` / `:term` / `:sh` — open the built-in terminal.
+    func openTerminal()
+    /// `:log` — open the git log.
+    func openGitLog()
+    /// What no window knows (`:e`, `:s`, `:N`, `/`): the editor's own —
+    /// a file's commands act on the editor's tab from whichever window
+    /// they were typed, as in vim. False when the editor does not know
+    /// the command either: the window answers "Not an editor command".
+    func executeEditorCommand(_ cmd: String) -> Bool
     /// Runs a git command in the command window. The optional
     /// follow-up starts automatically once the command SUCCEEDS (see
     /// CommandWindow.runCommand(then:)) — the branch picker's
@@ -32,6 +47,9 @@ protocol WindowDelegate: AnyObject {
     /// the whole file or a hunk): any clean editor tab for it should be
     /// reloaded from disk.
     func fileChangedOnDisk(_ path: String)
+    /// The `w` answer of the changed-on-disk confirm prompt, and the file
+    /// is written: a command that stopped at that question goes on.
+    func writeConfirmAnsweredWithWrite()
     /// The [R]eload answer of the changed-on-disk confirm prompt —
     /// discard the active tab's edits and reload it from disk.
     func reloadActiveBufferDiscardingEdits()

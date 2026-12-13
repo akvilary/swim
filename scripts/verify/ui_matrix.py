@@ -25,7 +25,14 @@ Every scenario drives the REAL editor on a pty and must simply pass:
   of the repository per trigger; a file the editor saves for the first
   time is listed at once, a file created outside reaches the open panel
   on arrival — a changed listing is read once — and a file created in
-  the explorer is listed and pointed at.
+  the explorer is listed and pointed at;
+  write and quit the way vim spells them: `:wqa` writes every changed
+  tab and leaves, stops on a tab whose file changed outside, `:x` leaves
+  an unmodified file alone where `:wq` writes it, an unknown command is
+  said aloud, and `:w` and `:e` typed in the explorer are the editor's
+  commands (`:e` opens the file and raises the editor), and the answer
+  `w` to the changed-on-disk question lets `:wq` close the tab and `:wqa`
+  write the rest and quit.
 
     python3 scripts/verify/ui_matrix.py [--bin <swim binary>] [--only a,b] [--dump]
 
@@ -776,6 +783,212 @@ def created_in_explorer(proj):
         if first(result["frames"], row) is None:
             return False, "the created file never appeared in the explorer"
         return True, "the explorer created the file and listed it"
+
+    return script, check
+
+
+# --- write and quit, the way vim spells them --------------------------------
+
+
+def second_tab():
+    """Keys that open b.go in a second tab: the explorer takes the focus
+    (Ctrl+E twice — close, reopen), the row below a.go is b.go, Enter
+    opens it in the editor and hands the focus back."""
+    return [ctrl("e"), sleep(0.5), ctrl("e"), sleep(0.8), key(b"j"), sleep(0.3), key(b"\r"), sleep(1.2)]
+
+
+def read(path):
+    with open(path) as handle:
+        return handle.read()
+
+
+@scenario("wqa-writes-every-changed-tab-and-quits", quit=False)
+def wqa_writes_all_and_quits(proj):
+    """Two changed tabs, `:wqa`: both files are written and the editor
+    leaves by itself. The command is one command (`wqall`, `xa` is its
+    twin) — not `:wq` with an `a`, and never a silence."""
+    def script(proj):
+        return [key(b"x"), sleep(0.3)] + second_tab() + [
+            key(b"x"), sleep(0.3), typed(":wqa"), key(b"\r"), sleep(1.5)]
+
+    def check(result):
+        a, b = (read(os.path.join(proj, n)) for n in ("a.go", "b.go"))
+        if a != gd.A_GO[1:] + "// dirty\n" or b != gd.B_GO[1:]:
+            return False, "not both tabs were written: a.go %r… b.go %r…" % (a[:14], b[:14])
+        if not result["clean"]:
+            return False, "the files were written, but the editor did not leave on `:wqa`"
+        return True, "every changed tab written, the editor gone — with no further key"
+
+    return script, check
+
+
+@scenario("wqa-stops-on-a-tab-whose-file-changed-on-disk")
+def wqa_stops_on_a_changed_file(proj):
+    """`:wqa` with a changed tab whose file was rewritten outside: the
+    command stops on THAT tab — it becomes the active one, the W12
+    question owns the command line — and nothing is written: not over
+    the changed file, and not the tab after it."""
+    def script(proj):
+        def rewrite():
+            write(os.path.join(proj, "a.go"), "// written outside\n")
+        return [key(b"x"), sleep(0.3)] + second_tab() + [
+            key(b"x"), sleep(0.3), run(rewrite), sleep(0.3),
+            typed(":wqa"), key(b"\r"), sleep(1.5)]
+
+    def check(result):
+        if first(result["frames"], lambda f: "Changed on disk" in f.status) is None:
+            return False, "the command did not stop on the changed file with its question"
+        a, b = (read(os.path.join(proj, n)) for n in ("a.go", "b.go"))
+        if a != "// written outside\n":
+            return False, "the changed file was written over: %r" % a[:30]
+        if b != gd.B_GO:
+            return False, "the tab after the one that stopped the command was written"
+        return True, "stopped on the changed tab with the question; nothing written"
+
+    return script, check
+
+
+@scenario("wq-answered-w-closes-the-tab", quit=False)
+def wq_answered_w_closes(proj):
+    """`:wq` meets a file changed outside: the question; the answer `w`
+    writes — and the command goes on, as vim's confirm does: the tab
+    closes and, it being the last, the editor leaves by itself."""
+    def script(proj):
+        def rewrite():
+            write(os.path.join(proj, "a.go"), "// written outside\n")
+        return [ctrl("e"), sleep(0.5), run(rewrite), sleep(0.3),
+                typed(":wq"), key(b"\r"), sleep(1.2), key(b"w"), sleep(1.5)]
+
+    def check(result):
+        a = read(os.path.join(proj, "a.go"))
+        if first(result["frames"], lambda f: "Changed on disk" in f.status) is None:
+            return False, "the question was never asked"
+        if a != gd.A_GO + "// dirty\n":
+            return False, "the word did not write the buffer's text: %r…" % a[:24]
+        if not result["clean"]:
+            return False, "written, but the editor did not leave: the command did not go on"
+        return True, "the answer wrote the file and the command closed the tab"
+
+    return script, check
+
+
+@scenario("wqa-answered-w-writes-the-rest-and-quits", quit=False)
+def wqa_answered_w_finishes(proj):
+    """`:wqa` with one tab's file changed outside and another tab changed:
+    the question on the first; the answer `w` writes it — and the command
+    goes on: the other tab is written and the editor leaves by itself."""
+    def script(proj):
+        def rewrite():
+            write(os.path.join(proj, "a.go"), "// written outside\n")
+        return [key(b"x"), sleep(0.3)] + second_tab() + [
+            key(b"x"), sleep(0.3), run(rewrite), sleep(0.3),
+            typed(":wqa"), key(b"\r"), sleep(1.2), key(b"w"), sleep(1.5)]
+
+    def check(result):
+        if first(result["frames"], lambda f: "Changed on disk" in f.status) is None:
+            return False, "the question was never asked"
+        a, b = (read(os.path.join(proj, n)) for n in ("a.go", "b.go"))
+        if a != gd.A_GO[1:] + "// dirty\n" or b != gd.B_GO[1:]:
+            return False, "not both tabs were written: a.go %r… b.go %r…" % (a[:14], b[:14])
+        if not result["clean"]:
+            return False, "both written, but the editor did not leave"
+        return True, "the answer wrote the first tab, the command wrote the rest and left"
+
+    return script, check
+
+
+def quits_on(command, rewritten):
+    """Builds a scenario: the explorer hidden (Ctrl+E), one unmodified
+    file open, `command` — the editor leaves by itself. The file's
+    mtime is taken before the run and compared after: `rewritten` says
+    whether the command is expected to write an unmodified file."""
+    def build(proj):
+        seen = {}
+
+        def script(proj):
+            seen["mtime"] = os.stat(os.path.join(proj, "a.go")).st_mtime_ns
+            return [ctrl("e"), sleep(0.5), typed(command), key(b"\r"), sleep(1.5)]
+
+        def check(result):
+            if not result["clean"]:
+                return False, "the editor did not leave on `%s`" % command
+            now = os.stat(os.path.join(proj, "a.go")).st_mtime_ns != seen["mtime"]
+            if now != rewritten:
+                return False, "an unmodified file was %s by `%s`" % (
+                    "left alone" if rewritten else "rewritten", command)
+            return True, "left on `%s`; the unmodified file %s" % (
+                command, "rewritten" if rewritten else "untouched")
+
+        return script, check
+    return build
+
+
+@scenario("x-leaves-an-unmodified-file-alone", quit=False)
+def x_leaves_an_unmodified_file(proj):
+    """`:x` on an unmodified file: the editor leaves, and the file is not
+    rewritten — `:x` writes only when changes were made (vim)."""
+    return quits_on(":x", rewritten=False)(proj)
+
+
+@scenario("wq-writes-an-unmodified-file", quit=False)
+def wq_writes_an_unmodified_file(proj):
+    """`:wq` on the same file: the editor leaves, and the file IS
+    rewritten — `:wq` always writes. The pair pins the difference."""
+    return quits_on(":wq", rewritten=True)(proj)
+
+
+@scenario("an-unknown-command-is-said-aloud")
+def unknown_command_is_said_aloud(proj):
+    """A command nobody knows is said aloud, as vim does (E492) — never
+    dropped in silence. `:quall` is a wrong abbreviation of `:qall`."""
+    def script(proj):
+        return [typed(":quall"), key(b"\r"), sleep(1.0)]
+
+    def check(result):
+        if first(result["frames"], lambda f: "Not an editor command: quall" in f.status) is None:
+            return False, "the wrong abbreviation was dropped in silence"
+        return True, "said aloud, and the editor stayed"
+
+    return script, check
+
+
+@scenario("w-typed-in-the-explorer-saves-the-editors-file")
+def w_from_the_explorer(proj):
+    """`:w` typed at the explorer is the editor's command, as in vim: a
+    file's commands act on the editor's tab from whichever window they
+    were typed."""
+    def script(proj):
+        return [key(b"x"), sleep(0.3), ctrl("e"), sleep(0.5), ctrl("e"), sleep(0.8),
+                typed(":w"), key(b"\r"), sleep(1.2)]
+
+    def check(result):
+        a = read(os.path.join(proj, "a.go"))
+        if a != gd.A_GO[1:] + "// dirty\n":
+            return False, "the editor's file was not saved from the explorer: %r…" % a[:16]
+        return True, "the editor's file was saved by a command typed in the explorer"
+
+    return script, check
+
+
+@scenario("e-typed-in-the-explorer-opens-the-file-in-the-editor")
+def e_from_the_explorer(proj):
+    """`:e` typed at the explorer is the editor's command, as in vim: the
+    file opens in the editor's tab, and the editor is raised and focused —
+    the next key is the editor's (here `x` changes the opened file)."""
+    def script(proj):
+        return [ctrl("e"), sleep(0.5), ctrl("e"), sleep(0.8),
+                typed(":e b.go"), key(b"\r"), sleep(1.2), key(b"x"), sleep(0.5)]
+
+    def check(result):
+        # The editor shows b.go, then with its first character gone — the
+        # key after the command was the editor's (a buffer change; the
+        # file on disk is not written). The line reads `<gutter>ackage
+        # main`: a whitespace right before the "a" tells the deleted "p".
+        if first(result["frames"], lambda f: "BLineThree" in text(f)) is None:
+            return False, "the file never opened in the editor"
+        if first(result["frames"], lambda f: "BLineThree" in text(f) and re.search(r"\sackage main", text(f))) is None:
+            return False, "the editor was not focused after the command: `x` did not reach it"
+        return True, "opened from the explorer, and the editor took the next key"
 
     return script, check
 

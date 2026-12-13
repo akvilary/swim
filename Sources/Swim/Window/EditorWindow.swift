@@ -904,35 +904,34 @@ class EditorWindow: Window {
     }
 
     override func executeCommand(_ cmd: String) -> Bool {
-        switch cmd {
-        case "w":
-            saveFile()
-        case "wq", "x":
-            // Not quitting when the write didn't happen — the
-            // changed-on-disk confirm may be pending or aborted.
-            if saveOrConfirm() {
-                delegate?.handleEditorCommand("wquit")
-            }
-        default:
-            if cmd.hasPrefix("e! ") {
-                editFile(String(cmd.dropFirst(3)).trimmingCharacters(in: .whitespaces))
-            } else if cmd.hasPrefix("e ") {
-                if modified { lastError = "No write since last change (add ! to override)" }
-                else { editFile(String(cmd.dropFirst(2)).trimmingCharacters(in: .whitespaces)) }
-            } else if let sub = Substitute.parse(cmd) {
-                runSubstitute(sub)
-            } else if cmd.hasPrefix("/") {
-                searchQuery = String(cmd.dropFirst())
-                lastSearchForward = true
-                searchNext()
-            } else if let line = Int(cmd), line >= 0 {
-                // `:N` — go to line N (1-based); `:0` clamps to the first line.
-                // Same line-jump as 123gg: gb snapshot + ~1/3 reveal.
-                jumpToLine(line - 1)
-            } else {
-                // Window-management commands (q, q!, qa, terminal, ...)
-                return super.executeCommand(cmd)
-            }
+        // The write-and-quit family is every window's (the base): here
+        // too the application sequences it — `:wq` writes, then closes.
+        if WriteQuit.parse(cmd) != nil { return super.executeCommand(cmd) }
+        return executeFileCommand(cmd) || super.executeCommand(cmd)
+    }
+
+    /// The editor's own commands — a file's: `:e`, `:s`, `/`, `:N`. They
+    /// act on the active tab from whichever window typed them: the base
+    /// `executeCommand` of every other window hands what it does not
+    /// know to them. False when the command is not one of them.
+    func executeFileCommand(_ cmd: String) -> Bool {
+        if cmd.hasPrefix("e! ") {
+            editFile(String(cmd.dropFirst(3)).trimmingCharacters(in: .whitespaces))
+        } else if cmd.hasPrefix("e ") {
+            if modified { lastError = "No write since last change (add ! to override)" }
+            else { editFile(String(cmd.dropFirst(2)).trimmingCharacters(in: .whitespaces)) }
+        } else if let sub = Substitute.parse(cmd) {
+            runSubstitute(sub)
+        } else if cmd.hasPrefix("/") {
+            searchQuery = String(cmd.dropFirst())
+            lastSearchForward = true
+            searchNext()
+        } else if let line = Int(cmd), line >= 0 {
+            // `:N` — go to line N (1-based); `:0` clamps to the first line.
+            // Same line-jump as 123gg: gb snapshot + ~1/3 reveal.
+            jumpToLine(line - 1)
+        } else {
+            return false
         }
         return true
     }
@@ -1193,41 +1192,128 @@ class EditorWindow: Window {
         }
     }
 
-    private func saveFile() {
-        _ = saveOrConfirm()
-    }
-
     /// `:w` with vim's W12 guard: if the file was rewritten externally
     /// since it was read (the mtime+size fingerprint differs — ADR
     /// 0001), or was never read at all (a tab with no stamp over a
     /// stat-able disk: an unreadable file, a FIFO), refuse to clobber
-    /// it silently — arm the confirm prompt and let the
-    /// next key decide. The prompt is
-    /// modal through command-mode ownership (the established "window
-    /// owns the input line" mechanism): every key routes here, `:` and
-    /// the global toggles included, and Escape cleans the state by
-    /// simply leaving command mode. Returns false when nothing was
-    /// written (confirm pending, aborted or failed) — `:wq`/`:x` must
-    /// not quit then.
+    /// it silently — arm the confirm prompt and let the next key decide.
+    /// The prompt is modal through command-mode ownership (the
+    /// established "window owns the input line" mechanism): every key
+    /// routes here, `:` and the global toggles included, and Escape
+    /// cleans the state by simply leaving command mode. `force` — the
+    /// `!` of `:w!`, `:wq!`, `:wqa!` — writes over the changed file
+    /// without asking. Returns false when nothing was written (confirm
+    /// pending, no file name, failed) — `:wq`/`:x` must not close the
+    /// tab then.
     @discardableResult
-    private func saveOrConfirm() -> Bool {
-        guard let path = filePath else {
-            if buffer?.totalLength ?? 0 > 0 {
-                lastError = "No file name"
-                return false
-            }
+    func write(force: Bool = false) -> Bool {
+        writeActiveTab(force: force, report: true)
+    }
+
+    /// The write of the active tab, shown: the question is asked in this
+    /// window's command line, a refusal names its reason on the status
+    /// line. `report` — whether the application hears of the write
+    /// (`fileSaved`: the git state follows, the explorer lists a file the
+    /// write created); a command that writes several tabs reports once,
+    /// for all of them (`saveAllModified`).
+    private func writeActiveTab(force: Bool, report: Bool) -> Bool {
+        pendingWriteConfirm = false
+        switch write(tabs.active, force: force) {
+        case .written:
+            lastError = nil
+            if report { delegate?.fileSaved() }
             return true
-        }
-        if !pendingWriteConfirm,
-           let diskStamp = FileStamp.of(path),
-           diskStamp != tabs.active.fileStamp {
+        case .nothingToWrite:
+            return true
+        case .noFileName:
+            lastError = "No file name"
+            return false
+        case .changedOnDisk:
+            // The question owns the command line until one key decides.
             pendingWriteConfirm = true
             enterCommandMode()
             lastError = Self.writeConfirmPrompt
             return false
+        case .failed:
+            return false                 // writeToDisk named the reason
         }
-        pendingWriteConfirm = false
-        return performWrite()
+    }
+
+    /// What writing a tab comes to — decided in ONE place for every
+    /// write (`:w`, `:wq`, `:wqa`).
+    private enum WriteOutcome {
+        /// The file holds the tab's text now.
+        case written
+        /// Nothing to write: a tab with neither a file name nor text.
+        case nothingToWrite
+        /// Text without a file name (vim's E32 for `:w`, E141 for `:wqa`).
+        case noFileName
+        /// The file changed on disk since the tab read it — the W12
+        /// question.
+        case changedOnDisk
+        /// The write itself failed; the reason is on the status line.
+        case failed
+    }
+
+    /// Decides a tab's write and performs it; nothing is shown here —
+    /// the caller owns the window. `force` — the `!` — writes over a
+    /// changed file without asking. A tab that never read its file, over
+    /// one that exists, counts as changed: nothing is known about what a
+    /// write would replace.
+    private func write(_ tab: EditorBuffer, force: Bool) -> WriteOutcome {
+        guard let path = tab.filePath else {
+            return tab.buffer.totalLength > 0 ? .noFileName : .nothingToWrite
+        }
+        if !force, let disk = FileStamp.of(path), disk != tab.fileStamp {
+            return .changedOnDisk
+        }
+        return writeToDisk(tab) ? .written : .failed
+    }
+
+    /// `:wqa` / `:xa` — write every changed tab. A tab the W12 guard
+    /// would ask about, one without a file name, or one whose write
+    /// fails STOPS the command: it becomes the active tab — the question
+    /// is asked in this window's command line, the reason stands on the
+    /// status line — and the answer is false, so nothing quits. The
+    /// application resumes the command when the answer to the question
+    /// is `w` (the write); any other answer leaves it to be repeated.
+    /// (vim reports every failed buffer at once; one at a time reads
+    /// simpler.) `force` — the `!` — writes over a file that changed on
+    /// disk without asking. Returns true when every changed tab is
+    /// written; whatever was written on the way out is reported once,
+    /// even when the command stopped.
+    func saveAllModified(force: Bool) -> Bool {
+        var written = false
+        defer { if written { delegate?.fileSaved() } }
+        for index in tabs.buffers.indices where tabs.buffers[index].modified {
+            // The active tab takes the way of `:w`. Another is written
+            // straight to disk — until it needs the user's word or its
+            // write fails: then it becomes the active tab and takes that
+            // way too, so the question is asked, the reason shown, here.
+            if index == tabs.activeIndex {
+                guard writeActiveTab(force: force, report: false) else { return false }
+            } else {
+                switch write(tabs.buffers[index], force: force) {
+                case .written, .nothingToWrite:
+                    break
+                case .changedOnDisk, .noFileName:
+                    showTab(at: index)
+                    guard writeActiveTab(force: force, report: false) else { return false }
+                case .failed:
+                    showTab(at: index)
+                    return false
+                }
+            }
+            written = true
+        }
+        return true
+    }
+
+    /// Makes the tab at `index` the active one, with everything that
+    /// follows an activation (the LSP, the reveal, the git decorations).
+    func showTab(at index: Int) {
+        tabs.activate(index)
+        activateCurrentTab()
     }
 
     private static let writeConfirmPrompt =
@@ -1249,7 +1335,10 @@ class EditorWindow: Window {
         case .char("w"), .char("W"):
             pendingWriteConfirm = false
             exitCommandMode()
-            _ = performWrite()
+            // The word was given: written without the guard. A command
+            // that stopped at this question goes on (`:wq` closes the
+            // tab, `:wqa` writes the rest and quits) — the application's.
+            if write(force: true) { delegate?.writeConfirmAnsweredWithWrite() }
         case .char("r"), .char("R"):
             pendingWriteConfirm = false
             exitCommandMode()
@@ -1257,7 +1346,7 @@ class EditorWindow: Window {
         case .char("q"), .char("Q"):
             pendingWriteConfirm = false
             exitCommandMode()
-            delegate?.handleEditorCommand("q!")
+            delegate?.handleEditorCommand(.quit(force: true))
         case .char("a"), .char("A"), .escape:
             pendingWriteConfirm = false
             exitCommandMode()
@@ -1269,10 +1358,12 @@ class EditorWindow: Window {
         return true
     }
 
-    @discardableResult
-    private func performWrite() -> Bool {
-        guard let path = filePath, let buf = buffer else { return false }
-        let text = buf.getAllText()
+    /// Writes `tab` to its file and records it saved — the disk half of
+    /// every write (`:w`, `:wq`, `:wqa`); telling the application is the
+    /// caller's, once per command. The stamp is taken AFTER the write, so
+    /// the external-change sweep never flags our own save.
+    private func writeToDisk(_ tab: EditorBuffer) -> Bool {
+        guard let path = tab.filePath else { return false }
         do {
             // FileWriter, not String.write: the Foundation replace
             // swaps the inode (mode reset to umask — probed: 0640
@@ -1280,11 +1371,9 @@ class EditorWindow: Window {
             // which would silently rewrite /etc permissions and break
             // links on every save. The writer resolves the path,
             // restores the original owner/group/mode, and renames.
-            try FileWriter.write(text, to: path)
-            modified = false
-            tabs.noteSaved()
-            lastError = nil
-            delegate?.fileSaved()
+            try FileWriter.write(tab.buffer.getAllText(), to: path)
+            tab.modified = false
+            tab.fileStamp = FileStamp.of(path)
             return true
         } catch {
             lastError = "Error saving: \(error.localizedDescription)"
@@ -1292,9 +1381,10 @@ class EditorWindow: Window {
         }
     }
 
-    /// The changed-on-disk confirm prompt is armed (see `saveOrConfirm`)
-    /// while the user answers it.
-    private var pendingWriteConfirm = false
+    /// The changed-on-disk confirm prompt is armed (see `write(force:)`)
+    /// while the user answers it. The application reads it to tell a
+    /// write that stopped at the question from one that failed.
+    private(set) var pendingWriteConfirm = false
 
     /// True while an interactive session owns the editor's command line —
     /// the `:s///c` confirm walk or the changed-on-disk write confirm.

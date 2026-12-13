@@ -644,7 +644,10 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
             _ = owner.handleCommandModeKey(key)
             // A command like `:e` may have opened a file while the editor
             // was hidden or another space was active — reveal it now.
-            if isEnter, owner === editor, case .normal = editor.mode,
+            // From whichever window the command came (`:e` typed in the
+            // explorer is the editor's command too); not while the editor
+            // holds a prompt of its own.
+            if isEnter, editor.mode != .command,
                editor.filePath != nil, editor.filePath != pathBefore {
                 if !editor.visible { ensureEditorVisible() }
                 if spaces.current.id != "editor" { switchToSpace("editor") }
@@ -1014,7 +1017,7 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
     /// open-only like `:terminal`, it never closes what it names).
     /// Fresh session every open — a commit may have landed since the
     /// last visit, and so may a branch switch made outside swim.
-    private func openGitLog() {
+    func openGitLog() {
         if maximized != nil { restoreMaximized() }
         if spaces.current.id != "editor" { switchToSpace("editor") }
         gitLog.prepare()
@@ -1080,7 +1083,7 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
         openTerminal()
     }
 
-    private func openTerminal() {
+    func openTerminal() {
         if maximized != nil { restoreMaximized() }
         if spaces.current.id != "editor" { switchToSpace("editor") }
         let cwd = startDirectory
@@ -1368,32 +1371,90 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
         statusBar.dirty = true
     }
 
-    func handleEditorCommand(_ cmd: String) {
+    /// The write-and-quit family, executed (`WriteQuit` — spelled as vim
+    /// spells it, typed in any window). A file's commands are the
+    /// editor's: the tab they act on is its active one, whichever window
+    /// typed them (the commit editor's are its own — it commits).
+    func handleEditorCommand(_ cmd: WriteQuit) {
+        // A new command ends whatever waited at the changed-on-disk
+        // question before it.
+        commandAwaitingWriteConfirm = nil
         switch cmd {
-        case "quit", "q", "bd":
-            closeFocusedWindow(force: false)
-        case "forcequit", "bd!", "q!":
-            closeFocusedWindow(force: true)
-        case "wquit":
-            closeCurrentTab(force: false)
-        case "terminal", "term", "sh":
-            openTerminal()
-        case "log":
-            openGitLog()
-        case "qa":
+        case .write(let force):
+            editor.write(force: force)
+        case .writeQuit(let force), .exit(let force):
+            // `:x` writes only when changes were made (vim). Neither
+            // closes when the write did not happen — it failed, or it
+            // stopped at the changed-on-disk question.
+            let written = if case .exit = cmd, !editor.modified { true } else { editor.write(force: force) }
+            if written {
+                closeCurrentTab(force: false)
+            } else {
+                awaitingWriteConfirm(cmd)
+            }
+        case .quit(let force):
+            closeFocusedWindow(force: force)
+        case .quitAll(let force):
             // vim semantics: refuse to quit all while any tab has unsaved
-            // changes; `qa!` discards them.
-            if editor.tabs.anyModified {
+            // changes; `!` discards them.
+            if force {
+                running = false
+            } else if editor.tabs.anyModified {
                 editor.lastError = "No write since last change (add ! to force)"
                 updateStatusBar()
             } else {
                 running = false
             }
-        case "qa!":
+        case .writeQuitAll(let force):
+            writeQuitAll(force: force)
+        }
+    }
+
+    /// The command that stopped at the changed-on-disk question and is to
+    /// go on once the user's word has written the file — vim's confirm
+    /// does not swallow a command.
+    private var commandAwaitingWriteConfirm: WriteQuit?
+
+    /// A write that wrote nothing. When it stopped at the question, its
+    /// command waits there; any other answer than `w` leaves it undone.
+    private func awaitingWriteConfirm(_ cmd: WriteQuit) {
+        if editor.pendingWriteConfirm { commandAwaitingWriteConfirm = cmd }
+    }
+
+    /// `:wqa`: every changed tab written, and the application leaves. A
+    /// tab that stops the command is the active one, its reason on the
+    /// status bar.
+    private func writeQuitAll(force: Bool) {
+        if editor.saveAllModified(force: force) {
             running = false
-        default:
+        } else {
+            awaitingWriteConfirm(.writeQuitAll(force: force))
+        }
+    }
+
+    /// The question was answered `w` and the file is written: the command
+    /// that stopped there goes on — `:wq`/`:x` close the tab, `:wqa`
+    /// writes the rest and quits (and asks again for the next tab that
+    /// needs the word).
+    func writeConfirmAnsweredWithWrite() {
+        guard let command = commandAwaitingWriteConfirm else { return }
+        commandAwaitingWriteConfirm = nil
+        switch command {
+        case .writeQuit, .exit:
+            closeCurrentTab(force: false)
+        case .writeQuitAll(let force):
+            writeQuitAll(force: force)
+        case .write, .quit, .quitAll:
             break
         }
+    }
+
+    /// A command line no window knows is the editor's, if it is a file's
+    /// (`:e`, `:s`, `:N`, `/`): it acts on the editor's active tab from
+    /// whichever window it was typed. False when the editor does not
+    /// know it either — the window answers "Not an editor command".
+    func executeEditorCommand(_ cmd: String) -> Bool {
+        editor.executeFileCommand(cmd)
     }
 
     private func closeCurrentTab(force: Bool) {

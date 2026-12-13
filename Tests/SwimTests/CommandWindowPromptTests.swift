@@ -49,7 +49,7 @@ import Foundation
         _ = window.handleCommandModeKey(.char("q"))
         _ = window.handleCommandModeKey(.enter)
 
-        #expect(stub.editorCommands == ["q"], "Enter did not execute the typed command")
+        #expect(stub.editorCommands == [.quit(force: false)], "Enter did not execute the typed command")
         #expect(window.session?.isAwaitingInput == true, "the typed command went out as the credential")
         #expect(window.mode == .command)
         #expect(window.commandModeLabel() == "PASSWORD", "the prompt did not take the line after the command")

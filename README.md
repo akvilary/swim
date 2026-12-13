@@ -212,11 +212,17 @@ Caveats worth knowing:
 
 ### Commands
 
-- `:w` — save
+Commands are spelled as in vim: a name may be shortened to any unambiguous beginning (`:qu` is `:quit`, `:qa` is `:qall`), `!` is glued to it, and no spaces are allowed around the command. An unknown command is said aloud (`Not an editor command: …`). A file's commands act on the editor's tab from whichever window they are typed.
+
+- `:w` — save; `:w!` writes over a file that changed on disk without asking
 - `:q` — close focused window (editor tab or panel; refuses unsaved changes)
 - `:wq` — save and close the editor tab
+- `:x` — close the editor tab, saving only if it has changes
 - `:q!` — force close
-- `:qa` — quit the app
+- `:qa` — quit the app (refuses unsaved changes); `:qa!` discards them
+- `:wqa`, `:xa` — save every changed tab and quit; a tab that cannot be saved without a question (no file name, changed on disk) stops the command on that tab — `:wqa!` writes without asking
+
+When a write asks whether the file changed on disk (`Changed on disk — w: write, r: reload, q: quit, a: abort`), the answer `w` writes the file and the command goes on: `:wq` closes the tab, `:wqa` writes the rest and quits.
 - `:e <path>` — open file (reveals a hidden editor); a directory is refused: `"…" is a directory` (vim's E502 text)
 - `:terminal` / `:term` / `:sh` — open the built-in terminal
 - `:log` — open the git log window
@@ -271,7 +277,7 @@ Sources/Swim/
 Package.resolved             # The two dependencies, pinned
 scripts/verify/              # End-to-end checks on a real pty (python3, stdlib only)
 ├── gd_matrix.py             # A late `gd` answer: 17 scenarios, real binary, fake language server
-└── ui_matrix.py             # What the user sees under real keys: 32 scenarios (resize, SIGTERM, results without a key, ordering under real timing…)
+└── ui_matrix.py             # What the user sees under real keys: 41 scenarios (resize, SIGTERM, results without a key, ordering under real timing…)
 ```
 
 ## License

@@ -71,10 +71,13 @@ final class EditorBuffer {
     /// external agent — see ADR 0001). Nil = unknown: the file could not
     /// be stated at open, OR it was never read (makeTab stamps only
     /// content actually read — a stat-able path whose read failed keeps
-    /// no stamp). The pre-write guard in `saveOrConfirm` reads it too:
-    /// nil ON DISK skips the guard, so `:w` recreates a deleted file
-    /// (vim semantics), while a nil stamp under a stat-able disk ASKS —
-    /// never a silent overwrite of a file the buffer never held.
+    /// no stamp). The pre-write guard (`EditorWindow.write`)
+    /// reads it too: nil ON DISK skips the guard, so `:w` recreates a
+    /// deleted file (vim semantics), while a nil stamp under a stat-able
+    /// disk ASKS — never a silent overwrite of a file the buffer never
+    /// held. A write takes the stamp anew (the `fileStamp` of a saved
+    /// tab is the file as just written, so the external-change sweep
+    /// never flags swim's own save).
     var fileStamp: FileStamp? = nil
     /// Line-level git status for the gutter number coloring (nil — not
     /// fetched / not in a repository). Stored per tab so it survives tab
@@ -344,10 +347,12 @@ final class BufferManager {
         return old
     }
 
-    /// The file was just written by `:w` — record its fingerprint so the
-    /// external-change sweep doesn't flag our own save.
-    func noteSaved() {
-        if let path = active.filePath { active.fileStamp = FileStamp.of(path) }
+    /// Makes the tab at `index` the active one — for a caller with a
+    /// reason to show it (`:wqa` names a tab that stopped it). The
+    /// window's `showTab(at:)` adds what follows an activation.
+    func activate(_ index: Int) {
+        guard buffers.indices.contains(index) else { return }
+        activeIndex = index
     }
 
     /// `gt` / `gT` — cycle active tab with wrap-around.

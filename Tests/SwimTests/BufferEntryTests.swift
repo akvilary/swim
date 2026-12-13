@@ -120,7 +120,7 @@ struct BufferEntryTests {
 
             makeFile(target, "arrived")
             #expect(FileStamp.of(link) != nil)
-            _ = w.executeCommand("w")
+            w.write()                    // the write `:w` asks the application for
             #expect(w.lastError?.hasPrefix("Changed on disk") == true, "the pre-write guard must ask")
             #expect(w.mode == .command, "the confirm prompt owns the command line")
         }
@@ -145,7 +145,7 @@ struct BufferEntryTests {
             let w = makeTestEditor(lineCount: 0)
             _ = w.executeCommand("e \(fresh)")
             w.buffer?.insert("hello", at: 0)
-            _ = w.executeCommand("w")
+            w.write()                    // the write `:w` asks the application for
             #expect(w.lastError == nil, "nothing on disk — no prompt")
             #expect(w.mode == .normal)
             #expect(w.tabs.active.fileStamp == FileStamp.of(fresh))
@@ -196,7 +196,7 @@ struct BufferEntryTests {
             #expect(w.tabs.reloadChangedOnDisk().isEmpty)
             #expect(w.tabs.active.fileStamp == nil)
             #expect(w.tabs.active.buffer.getAllText() == "typed")
-            _ = w.executeCommand("w")
+            w.write()                    // the write `:w` asks the application for
             #expect(w.lastError?.hasPrefix("Changed on disk") == true)
         }
     }

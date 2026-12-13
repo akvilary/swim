@@ -392,7 +392,11 @@ func waitUntil<W: Window>(_ window: W, timeout: Duration = conditionDeadline,
     /// order. The branch name tests assert on the exact args the
     /// picker hands over.
     var gitCommands: [(label: String, args: [String])] = []
-    var editorCommands: [String] = []
+    /// Every command of the write-and-quit family the windows handed
+    /// over (`:q`, `:wqa`, …), in order, parsed.
+    var editorCommands: [WriteQuit] = []
+    var terminalOpens = 0
+    var logOpens = 0
     /// Paths a window reported changed on disk (a discard that rewrote
     /// a working-tree file) — the tests pin that the app is told.
     var reloadedFromDisk: [String] = []
@@ -402,7 +406,14 @@ func waitUntil<W: Window>(_ window: W, timeout: Duration = conditionDeadline,
 
     func openFile(_ path: String) {}
     func openFileAtLine(_ path: String, line: Int) {}
-    func handleEditorCommand(_ cmd: String) { editorCommands.append(cmd) }
+    func handleEditorCommand(_ cmd: WriteQuit) { editorCommands.append(cmd) }
+    func openTerminal() { terminalOpens += 1 }
+    func openGitLog() { logOpens += 1 }
+    /// The editor standing behind the stub, if a test sets one: a
+    /// command no window knows is handed to it, the way the application
+    /// hands it to the real one.
+    weak var editor: EditorWindow?
+    func executeEditorCommand(_ cmd: String) -> Bool { editor?.executeFileCommand(cmd) ?? false }
     func runGitCommand(label: String, args: [String], then followUp: (label: String, args: [String])?) {
         gitCommands.append((label, args))
         if let followUp { gitCommands.append(followUp) }
@@ -410,7 +421,12 @@ func waitUntil<W: Window>(_ window: W, timeout: Duration = conditionDeadline,
     func gitCommandFinished(_ label: String) {}
     func terminalCommandFinished() {}
     func requestCommitMessage(prefill: String, amend: Bool, amendTarget: String) {}
-    func requestCommit() {}
+    var commitRequests = 0
+    func requestCommit() { commitRequests += 1 }
+    /// How many times the changed-on-disk question was answered `w` and
+    /// the file was written.
+    var writeConfirmAnswers = 0
+    func writeConfirmAnsweredWithWrite() { writeConfirmAnswers += 1 }
     func reportError(_ message: String) { reported.append(message) }
     /// How many repaints were asked for: the spinner tests count ticks,
     /// the action tests count the one a landing asks for.
@@ -418,7 +434,10 @@ func waitUntil<W: Window>(_ window: W, timeout: Duration = conditionDeadline,
     func requestRender() { renders += 1 }
     func updatePreview(path: String?, highlightLine: Int) {}
     func bufferClosed(_ buffer: EditorBuffer) { closedBuffers.append(buffer) }
-    func fileSaved() {}
+    /// How many `fileSaved` reports came: a command that wrote several
+    /// tabs reports once.
+    var saves = 0
+    func fileSaved() { saves += 1 }
     func gitWorktreeChanged() { worktreeChanges += 1 }
     func fileChangedOnDisk(_ path: String) { reloadedFromDisk.append(path) }
     func reloadActiveBufferDiscardingEdits() {}
