@@ -117,12 +117,18 @@ final class Terminal {
     private func signalEvents(from fd: Int32) -> (AsyncStream<Void>, DispatchSourceRead) {
         let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: signalQueue)
-        source.setEventHandler {
+        // Both handlers run on `signalQueue`, never on the main actor —
+        // said so: a closure formed inside an actor-isolated context may
+        // be taken for the actor's own, and libdispatch calling it off
+        // the actor is a runtime trap on macOS (its libdispatch asserts
+        // the queue; Linux's does not). The cancel handler runs when the
+        // sources go at exit — every quit ended in SIGTRAP there.
+        source.setEventHandler { @Sendable in
             var buffer = [UInt8](repeating: 0, count: 256)
             while read(fd, &buffer, buffer.count) > 0 {}    // non-blocking: the empty pipe ends the drain
             continuation.yield(())
         }
-        source.setCancelHandler { continuation.finish() }
+        source.setCancelHandler { @Sendable in continuation.finish() }
         source.resume()
         return (stream, source)
     }
