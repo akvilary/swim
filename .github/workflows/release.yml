@@ -34,8 +34,13 @@ jobs:
       # developing — so a release is published only after what Linux runs
       # by hand passes on a real Mac: the unit suite with real processes,
       # and both pty matrices on the real binary.
+      #
+      # Serial: the runner has three cores, and the suite spawns hundreds
+      # of real children — in parallel they starve each other past the
+      # ten-second deadlines the waits give a broken condition (measured:
+      # five tests red in 38 s; serial, green in 30).
       - name: Unit tests
-        run: swift test
+        run: swift test --no-parallel
 
       - name: End-to-end — go to definition
         run: python3 scripts/verify/gd_matrix.py --bin .build/apple/Products/Release/Swim --expect green
