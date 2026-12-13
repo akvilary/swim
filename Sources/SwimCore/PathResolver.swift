@@ -79,12 +79,40 @@ public enum PathResolver {
     /// and the lexical one otherwise — defined by the spelling and the
     /// disk state, possibly by the toolchain. Coherent regardless: the
     /// tab's identity, its content read, its stamp and its save all
-    /// derive from this one string. A pure function of a path string —
-    /// callable from any thread (the git-stats task normalizes on its
-    /// own); `real` it is not: this spelling may still contain symlinks.
+    /// derive from this one string. `real` it is not: this spelling may
+    /// still contain symlinks. Callable from any thread (the git-stats
+    /// task normalizes on its own); like Foundation's own standardization
+    /// it reads the disk — see `underExistingAncestor`.
     public static func normalize(_ path: String) -> String {
         guard !path.isEmpty else { return path }
-        return URL(fileURLWithPath: path).standardizedFileURL.path
+        return underExistingAncestor(URL(fileURLWithPath: path).standardizedFileURL.path)
+    }
+
+    /// Foundation standardizes a path only as far as the WHOLE of it
+    /// exists. On a Mac an existing file under `/private/tmp` is spelled
+    /// `/tmp/…`, and the same path before it is written is left as is:
+    /// the identity of a new file flipped the moment `:w` created it,
+    /// and every string comparison of a path against the tree — the
+    /// explorer's relist of a saved file, its reveal of an opened one —
+    /// missed (probed on a Mac). So the part that exists decides the
+    /// spelling: the nearest existing ancestor is standardized and the
+    /// missing tail is appended to it unchanged — the spelling the path
+    /// keeps once it exists. Where Foundation resolves nothing (Linux),
+    /// or the whole path exists already, this is the identity itself.
+    private static func underExistingAncestor(_ path: String) -> String {
+        var tail: [String] = []
+        var candidate = path
+        while true {
+            let parent = (candidate as NSString).deletingLastPathComponent
+            let leaf = (candidate as NSString).lastPathComponent
+            guard !leaf.isEmpty, parent != candidate else { return path }    // the root itself
+            if FileManager.default.fileExists(atPath: parent) {
+                let resolved = URL(fileURLWithPath: parent).standardizedFileURL.path
+                return resolved == parent ? path : resolved + "/" + ([leaf] + tail).joined(separator: "/")
+            }
+            tail.insert(leaf, at: 0)
+            candidate = parent
+        }
     }
 
     /// lstat of the final component — the same call shape

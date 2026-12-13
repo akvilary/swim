@@ -153,4 +153,38 @@ struct PathResolverTests {
             #expect(PathResolver.isDirectory("~/"))
         }
     }
+
+    // MARK: - Identity (normalize)
+
+    /// The identity of a new file is the one it keeps once the file
+    /// exists. On a Mac Foundation spells an existing file under
+    /// `/private/tmp` as `/tmp/…` and leaves the same path before it is
+    /// written as is — `normalize` resolves through the nearest existing
+    /// ancestor, so the spelling never flips at `:w`. On Linux Foundation
+    /// resolves nothing, so the contract reads as plain stability here;
+    /// the pty scenarios that failed on a Mac (the boot reveal, the newest
+    /// active file, a new file saved) hold it there.
+    @Test func identityOfANewFileSurvivesItsCreation() throws {
+        try withTempDirectory("pnormalize") { dir in
+            try FileManager.default.createDirectory(atPath: dir + "/real", withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(atPath: dir + "/link", withDestinationPath: dir + "/real")
+            let fresh = dir + "/link/new.txt"
+            let before = PathResolver.normalize(fresh)
+            writeFile(fresh, "content")
+            #expect(PathResolver.normalize(fresh) == before)
+        }
+    }
+
+    @Test func identityUnderMissingDirectoriesKeepsTheTail() throws {
+        try withTempDirectory("pnormalize") { dir in
+            #expect(PathResolver.normalize(dir + "/no/such/new.txt") == dir + "/no/such/new.txt")
+            #expect(PathResolver.normalize(dir + "/") == PathResolver.normalize(dir))
+        }
+    }
+
+    @Test func identityOfARelativePathLiesUnderTheWorkingDirectory() {
+        let cwd = FileManager.default.currentDirectoryPath
+        #expect(PathResolver.normalize("new.txt") == PathResolver.normalize(cwd) + "/new.txt")
+        #expect(PathResolver.normalize("") == "")
+    }
 }
