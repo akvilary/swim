@@ -42,11 +42,15 @@ jobs:
       - name: Unit tests
         run: swift test --no-parallel
 
+      # Serial too (`--jobs 1`): a scenario is an editor, a language
+      # server and git at once — four of them on three cores miss the
+      # seconds the harness gives an exit and an answer (measured: every
+      # scenario behaved, and every one was judged by its exit).
       - name: End-to-end — go to definition
-        run: python3 scripts/verify/gd_matrix.py --bin .build/apple/Products/Release/Swim --expect green
+        run: python3 scripts/verify/gd_matrix.py --bin .build/apple/Products/Release/Swim --expect green --jobs 1
 
       - name: End-to-end — what the user sees
-        run: python3 scripts/verify/ui_matrix.py --bin .build/apple/Products/Release/Swim
+        run: python3 scripts/verify/ui_matrix.py --bin .build/apple/Products/Release/Swim --jobs 1
 
       - name: Package binary
         run: |
