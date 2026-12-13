@@ -1111,7 +1111,7 @@ def main():
         if missing:
             sys.exit("unknown scenario(s): " + ", ".join(sorted(missing)))
 
-    work = tempfile.mkdtemp(prefix="swim-ui-matrix-")
+    work = gd.make_workdir("swim-ui-matrix-")
     failed = 0
     try:
         base, fake_bin = gd.make_base(work)

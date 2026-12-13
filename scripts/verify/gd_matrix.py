@@ -544,6 +544,19 @@ SCENARIOS = [
 
 # --- fixture and runner -------------------------------------------------------
 
+def make_workdir(prefix):
+    """Where a run keeps its fixtures: `/tmp` where it can be written — the
+    same short paths on a Mac as on Linux. The Mac's own temp root
+    (`/var/folders/…/T/`) spells a fixture's path some thirty characters
+    longer, and a status message that quotes a path (`"…" is a directory`)
+    loses its reason at the edge of the bar."""
+    for root in ("/tmp", None):
+        try:
+            return tempfile.mkdtemp(prefix=prefix, dir=root)
+        except OSError:
+            continue
+
+
 def make_base(work):
     """A git repository with two Go files, the working tree dirty (the git
     panel's `c` offers a commit when there is a change), plus the fake server."""
@@ -720,7 +733,7 @@ def main():
         if missing:
             sys.exit("unknown scenario(s): " + ", ".join(sorted(missing)))
 
-    work = tempfile.mkdtemp(prefix="swim-gd-matrix-")
+    work = make_workdir("swim-gd-matrix-")
     failed = []
     try:
         base, fake_bin = make_base(work)
