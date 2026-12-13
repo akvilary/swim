@@ -1,39 +1,6 @@
 import Foundation
 import SwimCore
 
-private struct GitRefreshResult {
-    let branch: String
-    let repoRoot: String
-    let statusOutput: String
-    /// Value of the panel's request clock when this refresh started —
-    /// orders the refresh against diff requests (see reloadOpenDiff).
-    let requestSerial: Int
-}
-
-struct GitFileStatus {
-    let status: String
-    let filePath: String
-    let staged: Bool
-    /// Original path for staged renames/copies (`R`/`C`); nil otherwise.
-    let origPath: String?
-
-    /// The panel row letter: staged rows speak `A` (everything in the
-    /// index is added to the next commit) — except a staged DELETION,
-    /// which keeps `D`: an "A" on a removed file would be a lie — and
-    /// an UNMERGED entry (a merge conflict: `UU`), which speaks `C`
-    /// in BOTH sections: it is not an addition nor a plain change but
-    /// a conflict waiting for resolution (`U` would read as
-    /// "unstaged"); unstaged rows otherwise show their real worktree
-    /// letter (`M`/`D`); untracked keeps the classic `?`. One source
-    /// of truth for the rendered row and the `yy` yank text.
-    var sectionLetter: Character {
-        if status == "?" { return "?" }
-        if status == "U" { return "C" }
-        if staged { return status == "D" ? "D" : "A" }
-        return Character(status)
-    }
-}
-
 private struct DiffHunk {
     let headerLine: Int  // index of the @@ line in diffLines
     let contentEnd: Int  // exclusive: index of next @@ or diffLines.count
@@ -107,8 +74,13 @@ private struct StatusList {
     }
 }
 
+@MainActor
 class GitPanelWindow: Window {
     override var availableModes: [WindowMode] { [.menu, .visualLine, .command] }
+    /// The owner of the repository state and the door to git: the
+    /// panel asks it for nothing but its own actions — the list, the
+    /// branch and the root arrive through `gitStatusDidChange()`.
+    var git: GitManager?
     private var stagedFiles: [GitFileStatus] = []
     private var unstagedFiles: [GitFileStatus] = []
     private var untrackedFiles: [GitFileStatus] = []
@@ -118,7 +90,6 @@ class GitPanelWindow: Window {
     private var selectedSection: Int = 0
     private var selectedRow: Int = 0
     private var scrollOffset: Int = 0
-    private(set) var currentBranch: String = ""
     private var diffLines: [Substring] = []
     private var diffHunks: [DiffHunk] = []
     /// Gutter numbers parallel to `diffLines` (nil — no number: hunk
@@ -135,32 +106,22 @@ class GitPanelWindow: Window {
     private var diffPath: String = ""
     private var diffStaged: Bool = false
     private var diffUntracked: Bool = false
-    private(set) var isDiffLoading: Bool = false
-    private var diffSpinner = Spinner()
+    /// The file diff's load in flight — an animated wait.
+    private let diffWait = SpinnerWait()
+    var isDiffLoading: Bool { diffWait.isActive }
     private let diffTask = BackgroundTask<[Substring]>()
+    /// The manager's `generation` when the diff shown was asked for. A
+    /// status landing re-requests the diff only when the stamp is OLDER
+    /// than the request that landed: a diff asked for while that request
+    /// was already running carries its number and is the fresher one.
+    private var diffGitGeneration = 0
 
-    private(set) var isRefreshing: Bool = false
-    /// True between `prepareOpen` and the landing of ITS fetch: the
-    /// open itself asked for the data, so the empty body shows the
-    /// loading spinner — background refreshes of an already-settled
-    /// panel (a finished command re-checking a clean list) keep their
-    /// stable "No changes" without a spinner flash.
+    /// True between `prepareOpen` and the landing of the refresh the
+    /// open asked for: the open itself asked for the data, so the
+    /// empty body shows no "No changes" — background refreshes of an
+    /// already-settled panel (a finished command re-checking a clean
+    /// list) keep their stable "No changes".
     private var isOpenLoading = false
-    private let gitTask = BackgroundTask<GitRefreshResult>()
-
-    /// Monotonic request clock, bumped on main thread by every
-    /// refresh and every diff request. Orders the two pipelines
-    /// against each other: a completing refresh must not reload a
-    /// diff that was requested LATER than the refresh began — that
-    /// diff is by definition fresher (see reloadOpenDiff).
-    private var requestSerial: Int = 0
-    /// Clock value of the latest diff request (runDiff).
-    private var diffRequestSerial: Int = 0
-
-    /// Absolute path of the repository root (git paths are always
-    /// repo-root-relative, even when `workingDirectory` is a subdirectory).
-    /// Resolved on refresh; resolved synchronously as a fallback until then.
-    private var repoRoot: String = ""
 
     private var pendingY: Bool = false
     /// Visual selection anchor; compared with the current position
@@ -169,20 +130,16 @@ class GitPanelWindow: Window {
     private var diffVisualStart: Int = 0
     private var selectionPosition: StatusPos { StatusPos(section: selectedSection, row: selectedRow) }
 
-    var workingDirectory: String = "" {
-        didSet { refresh() }
-    }
-
-    /// Runs a git command, surfacing failures as a red status-bar message
-    /// (same channel as editor errors, cleared by the next key press).
+    /// Runs a git command through the manager, surfacing failures as a
+    /// red status-bar message (same channel as editor errors, cleared by
+    /// the next key press). Awaited — it runs inside a key's action (see
+    /// Window.act).
     @discardableResult
-    private func runGit(_ args: [String], stdin: String? = nil) -> Shell.Result {
-        let result = Shell.git(args, workDir: workingDirectory, stdin: stdin)
+    private func runGit(_ args: [String], stdin: String? = nil) async -> Shell.Result {
+        guard let git else { return Shell.Result(stdout: "", stderr: "", exitCode: -1) }
+        let result = await git.run(args, stdin: stdin)
         if result.exitCode != 0 {
-            var detail = result.stderr.split(separator: "\n").first.map(String.init) ?? ""
-            detail = detail.trimmingCharacters(in: .whitespaces)
-                .replacingOccurrences(of: "fatal: ", with: "")
-                .replacingOccurrences(of: "error: ", with: "")
+            var detail = GitOutput.firstLine(ofStderr: result.stderr)
             if detail.isEmpty { detail = "exit code \(result.exitCode)" }
             let command = args.first ?? "?"
             delegate?.reportError("git \(command): \(detail)")
@@ -197,16 +154,14 @@ class GitPanelWindow: Window {
         ":(top,literal)\(path)"
     }
 
+    /// A repo-root-relative porcelain path as an absolute one: below the
+    /// root the manager's status landed. The rows are only ever read
+    /// after a landing, so the root is known wherever a row is acted
+    /// on; without one (no repository) the working directory stands in.
     private func absolutePath(_ repoRelativePath: String) -> String {
-        var root = repoRoot
-        if root.isEmpty {
-            root = Shell.git(["rev-parse", "--show-toplevel"], workDir: workingDirectory)
-                .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        guard !root.isEmpty, !root.hasPrefix("fatal") else {
-            return workingDirectory + "/" + repoRelativePath
-        }
-        return root + "/" + repoRelativePath
+        let root = git?.status.repoRoot ?? ""
+        let base = root.isEmpty ? (git?.workingDirectory ?? "") : root
+        return base + "/" + repoRelativePath
     }
 
     private func deleteFileOnDisk(_ repoRelativePath: String) {
@@ -242,12 +197,8 @@ class GitPanelWindow: Window {
         // no branch and the body is blank; the missing parts (the
         // list, the "@ branch") appear in one frame when the fetch
         // lands.
-        let branchLabel: String
-        if isOpenLoading || currentBranch.isEmpty {
-            branchLabel = "Git"
-        } else {
-            branchLabel = "Git @ \(currentBranch)"
-        }
+        let branchSuffix = isOpenLoading ? "" : (git?.branchSuffix ?? "")
+        let branchLabel = "Git\(branchSuffix)"
         if mode == .visualLine {
             headerPlate = HeaderPlate(text: " [ VISUAL ] \(branchLabel) ", fg: Theme.purple)
         } else {
@@ -331,9 +282,9 @@ class GitPanelWindow: Window {
         let title = "DIFF \(diffPath)"
 
         if isDiffLoading {
-            headerPlate = HeaderPlate(text: " \(diffSpinner.glyph) \(title) ", fg: Theme.blue)
+            headerPlate = HeaderPlate(text: " \(diffWait.glyph) \(title) ", fg: Theme.blue)
             drawPlate()
-            drawCenteredMessage("\(diffSpinner.glyph) Loading...", fg: Theme.blue)
+            drawCenteredMessage("\(diffWait.glyph) Loading...", fg: Theme.blue)
             return
         }
 
@@ -452,10 +403,10 @@ class GitPanelWindow: Window {
                 pendingY = false
             case .char("a"):
                 pendingY = false
-                addFromDiff()
+                act { await self.addFromDiff() }
             case .char("d"):
                 pendingY = false
-                dropFromDiff()
+                act { await self.dropFromDiff() }
             case .char("y"):
                 if pendingY {
                     yankDiffLines(diffCursorRow...diffCursorRow)
@@ -472,7 +423,7 @@ class GitPanelWindow: Window {
                 pendingY = false; dirty = true
             case .escape:
                 if mode == .visualLine { mode = .menu; dirty = true }
-                else { showDiff = false; dirty = true }
+                else { closeDiffView() }
                 pendingY = false
             default:
                 pendingY = false
@@ -493,22 +444,22 @@ class GitPanelWindow: Window {
             showDiffForSelected()
         case .char("a"):
             mode = .menu; pendingY = false
-            addSelected()
+            act { await self.addSelected() }
         case .char("d"):
             mode = .menu; pendingY = false
-            dropSelected()
+            act { await self.dropSelected() }
         case .char("D"):
             mode = .menu; pendingY = false
-            forceDropSelected()
+            act { await self.forceDropSelected() }
         case .char("c"):
             mode = .menu; pendingY = false
-            delegate?.requestCommitMessage(prefill: preparedCommitMessage(), amend: false, amendTarget: "")
+            act { await self.openCommitAfterMerge() }
         case .char("C"):
             mode = .menu; pendingY = false
-            delegate?.requestCommitMessage(prefill: lastCommitMessage(), amend: false, amendTarget: "")
+            act { await self.openCommitWithLastMessage() }
         case .char("A"):
             mode = .menu; pendingY = false
-            requestAmend()
+            act { await self.requestAmend() }
         case .char("y"):
             if pendingY {
                 if let item = selectedItem { Terminal.shared.osc52Copy(item.visibleText) }
@@ -572,15 +523,14 @@ class GitPanelWindow: Window {
     /// resolved": `git add` writes the resolution into the index and
     /// clears the unmerged stages — the one safe action for a
     /// conflict. On an already-staged row the add is idempotent.
-    private func addSelected() {
+    private func addSelected() async {
         switch selectedItem {
         case .file(let file):
-            runGit(["add", "--", topPathspec(file.filePath)])
+            await runGit(["add", "--", topPathspec(file.filePath)])
         case nil:
             break
         }
-        refresh()
-        delegate?.gitWorktreeChanged()
+        await refreshed()
     }
 
     /// `d` — drop the change from where it currently lives. Staged
@@ -591,7 +541,7 @@ class GitPanelWindow: Window {
     /// exists where the change is NOT in the index yet —
     /// discard-after-unstage is the explicit two-step (`D` is the
     /// deliberate one-press exception, see forceDropSelected).
-    private func dropSelected() {
+    private func dropSelected() async {
         let section = statusList.sections.indices.contains(selectedSection)
             ? statusList.sections[selectedSection].kind : nil
         switch selectedItem {
@@ -602,9 +552,9 @@ class GitPanelWindow: Window {
                 if file.status == "R", let old = file.origPath {
                     paths.insert(topPathspec(old), at: 0)
                 }
-                runGit(["reset", "HEAD", "--"] + paths)
+                await runGit(["reset", "HEAD", "--"] + paths)
             case .unstaged:
-                if runGit(["checkout", "--", topPathspec(file.filePath)]).exitCode == 0 {
+                if await runGit(["checkout", "--", topPathspec(file.filePath)]).exitCode == 0 {
                     notifyBufferReload(file.filePath)
                 }
             case .untracked:
@@ -615,8 +565,7 @@ class GitPanelWindow: Window {
         case nil:
             break
         }
-        refresh()
-        delegate?.gitWorktreeChanged()
+        await refreshed()
         dirty = true
     }
 
@@ -653,7 +602,7 @@ class GitPanelWindow: Window {
     /// view `D` is a no-op: hunk-level surgery stays `d`'s, per-hunk
     /// force-discard would need reverse-apply against BOTH trees — a
     /// separate feature.
-    private func forceDropSelected() {
+    private func forceDropSelected() async {
         let section = statusList.sections.indices.contains(selectedSection)
             ? statusList.sections[selectedSection].kind : nil
         switch selectedItem {
@@ -662,15 +611,15 @@ class GitPanelWindow: Window {
             case .staged:
                 switch file.status {
                 case "A", "C":
-                    runGit(["rm", "-f", "--", topPathspec(file.filePath)])
+                    await runGit(["rm", "-f", "--", topPathspec(file.filePath)])
                 case "R":
                     if let old = file.origPath,
-                       runGit(["checkout", "HEAD", "--", topPathspec(old)]).exitCode == 0 {
+                       await runGit(["checkout", "HEAD", "--", topPathspec(old)]).exitCode == 0 {
                         notifyBufferReload(old)
-                        runGit(["rm", "-f", "--", topPathspec(file.filePath)])
+                        await runGit(["rm", "-f", "--", topPathspec(file.filePath)])
                     }
                 default:
-                    if runGit(["checkout", "HEAD", "--", topPathspec(file.filePath)]).exitCode == 0 {
+                    if await runGit(["checkout", "HEAD", "--", topPathspec(file.filePath)]).exitCode == 0 {
                         notifyBufferReload(file.filePath)
                     }
                 }
@@ -681,10 +630,10 @@ class GitPanelWindow: Window {
                 // conflict resolves to HEAD's side from either section,
                 // symmetric with the staged branch above.
                 if file.status == "U" {
-                    if runGit(["checkout", "HEAD", "--", topPathspec(file.filePath)]).exitCode == 0 {
+                    if await runGit(["checkout", "HEAD", "--", topPathspec(file.filePath)]).exitCode == 0 {
                         notifyBufferReload(file.filePath)
                     }
-                } else if runGit(["checkout", "--", topPathspec(file.filePath)]).exitCode == 0 {
+                } else if await runGit(["checkout", "--", topPathspec(file.filePath)]).exitCode == 0 {
                     notifyBufferReload(file.filePath)
                 }
             case .untracked:
@@ -695,8 +644,7 @@ class GitPanelWindow: Window {
         case nil:
             break
         }
-        refresh()
-        delegate?.gitWorktreeChanged()
+        await refreshed()
         dirty = true
     }
 
@@ -705,14 +653,14 @@ class GitPanelWindow: Window {
     /// "Merge branch 'x'"); concluding the merge is then edit-and-
     /// save. Git's comment lines (the "# Conflicts:" block) are
     /// annotations, not message — stripped. Outside a merge: empty.
-    private func preparedCommitMessage() -> String {
-        guard Shell.git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], workDir: workingDirectory).exitCode == 0 else {
+    private func preparedCommitMessage() async -> String {
+        guard let git, await git.run(["rev-parse", "-q", "--verify", "MERGE_HEAD"]).exitCode == 0 else {
             return ""
         }
-        let path = Shell.git(["rev-parse", "--git-path", "MERGE_MSG"], workDir: workingDirectory)
+        let path = await git.run(["rev-parse", "--git-path", "MERGE_MSG"])
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty, !path.hasPrefix("fatal"),
-              let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+              let text = FileReader.text(at: path) else {
             return ""
         }
         return text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -722,20 +670,9 @@ class GitPanelWindow: Window {
     }
 
     private func runDiff(for path: String, staged: Bool, untracked: Bool) {
-        requestSerial &+= 1
-        diffRequestSerial = requestSerial
+        guard let git else { return }
         let args: [String]
-        var workDir = workingDirectory
         if untracked {
-            // `--no-index` takes file operands (not pathspecs) — resolve
-            // them from the repo root so repo-root-relative paths work and
-            // the diff header stays root-relative.
-            var root = repoRoot
-            if root.isEmpty {
-                root = Shell.git(["rev-parse", "--show-toplevel"], workDir: workDir)
-                    .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !root.isEmpty, !root.hasPrefix("fatal") { workDir = root }
             args = ["diff", "--no-index", "/dev/null", path]
         } else if staged {
             args = ["diff", "--cached", "--", topPathspec(path)]
@@ -752,17 +689,29 @@ class GitPanelWindow: Window {
         diffGutterWidth = 4
         diffScrollOffset = 0
         diffCursorRow = 0
-        isDiffLoading = true
+        diffWait.begin(shownBy: self)
         showDiff = true
         mode = .menu
         pendingY = false
         dirty = true
 
-        let dir = workDir
-        diffTask.start {
-            let result = Shell.git(args, workDir: dir)
+        // Asked under the status request now running: the next landing
+        // re-requests this diff only if the stamp is older than the
+        // request that lands (see gitStatusDidChange) — a diff asked for
+        // while a request is in flight is fresher than its landing.
+        diffGitGeneration = git.generation
+        let directory = git.workingDirectory
+        let root = git.status.repoRoot
+        diffTask.start({
+            // `--no-index` takes file operands (not pathspecs) — resolve
+            // them from the repo root so repo-root-relative paths work
+            // and the diff header stays root-relative. The root is the
+            // status landing's: a diff is only ever asked for a row that
+            // landing brought.
+            let dir = untracked && !root.isEmpty ? root : directory
+            let result = await git.run(args, workDir: dir)
             return result.combined.split(separator: "\n", omittingEmptySubsequences: false)
-        }
+        }, delivering: diffLanded)
     }
 
     /// Annotates the loaded diff with gutter numbers via the pure
@@ -815,24 +764,23 @@ class GitPanelWindow: Window {
     /// `a` in a diff — add: stage the active hunk (`apply --cached`)
     /// or the whole untracked file. On a STAGED diff the hunk is
     /// already in the index — nothing to add, a quiet no-op.
-    private func addFromDiff() {
+    private func addFromDiff() async {
         guard !diffPath.isEmpty, !diffStaged else { return }
 
         if diffUntracked {
-            runGit(["add", "--", topPathspec(diffPath)])
+            await runGit(["add", "--", topPathspec(diffPath)])
         } else if let hunkIdx = activeHunkIndex() {
             let patch = buildPatchForHunk(diffHunks[hunkIdx])
             guard !patch.isEmpty else { return }
-            runGit(["apply", "--cached"], stdin: patch)
+            await runGit(["apply", "--cached"], stdin: patch)
         }
 
-        // The diff restarts immediately (loading spinner on this very
-        // keypress, hunks cleared synchronously — a double press finds
-        // nothing to act on); the completing refresh will NOT reload it
-        // again — its request clock value is older than this request.
-        refresh()
-        delegate?.gitWorktreeChanged()
-        runDiff(for: diffPath, staged: diffStaged, untracked: diffUntracked)
+        // The action ends on the fresh status list; the open diff is
+        // decided against it right here, and the landing does not decide
+        // it a second time for an action that is waiting (see
+        // gitStatusDidChange).
+        await refreshed()
+        reloadOpenDiff()
     }
 
     /// `d` in a diff — drop the hunk from where it lives: a STAGED
@@ -841,13 +789,13 @@ class GitPanelWindow: Window {
     /// second `d` from the unstaged diff), an unstaged diff discards it
     /// from the worktree (reverse-apply + reload of clean editor
     /// tabs), an untracked file is deleted from disk.
-    private func dropFromDiff() {
+    private func dropFromDiff() async {
         guard !diffPath.isEmpty else { return }
 
         if diffUntracked {
             deleteFileOnDisk(diffPath)
-            showDiff = false
-            refresh()
+            closeDiffView()
+            await refreshed()
             return
         }
 
@@ -855,25 +803,28 @@ class GitPanelWindow: Window {
         let patch = buildPatchForHunk(diffHunks[hunkIdx])
         guard !patch.isEmpty else { return }
         if diffStaged {
-            runGit(["apply", "--reverse", "--cached"], stdin: patch)
+            await runGit(["apply", "--reverse", "--cached"], stdin: patch)
         } else {
-            if runGit(["apply", "--reverse"], stdin: patch).exitCode == 0 {
+            if await runGit(["apply", "--reverse"], stdin: patch).exitCode == 0 {
                 notifyBufferReload(diffPath)
             }
         }
 
-        refresh()
-        delegate?.gitWorktreeChanged()
-        runDiff(for: diffPath, staged: diffStaged, untracked: diffUntracked)
+        await refreshed()
+        reloadOpenDiff()
     }
 
-    /// Full message (subject + body) of HEAD — the `C` prefill for a
-    /// follow-up commit with the same description. Empty when there is
-    /// no history yet (fresh repo): `C` then behaves like `c`.
-    private func lastCommitMessage() -> String {
-        let result = Shell.git(["log", "-1", "--format=%B"], workDir: workingDirectory)
-        guard result.exitCode == 0 else { return "" }
-        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// `c`: the commit editor on the message git prepared for a merge in
+    /// progress (empty outside one).
+    private func openCommitAfterMerge() async {
+        let shown = visible
+        openCommit(amend: false, amendTarget: "", prefill: await preparedCommitMessage(), shown: shown)
+    }
+
+    /// `C`: the commit editor on HEAD's message, for a follow-up commit.
+    private func openCommitWithLastMessage() async {
+        let shown = visible
+        openCommit(amend: false, amendTarget: "", prefill: await git?.commitMessage() ?? "", shown: shown)
     }
 
     /// `A` — amend HEAD: the commit window opens with the last
@@ -892,9 +843,10 @@ class GitPanelWindow: Window {
     /// revert (`c` concludes each). A rebase `edit` stop is
     /// deliberately NOT in the list: amending there IS the standard
     /// rebase workflow, and git allows it.
-    private func requestAmend() {
-        let workDir = workingDirectory
-        let head = Shell.git(["rev-parse", "-q", "--verify", "HEAD"], workDir: workDir)
+    private func requestAmend() async {
+        let shown = visible
+        guard let git else { return }
+        let head = await git.run(["rev-parse", "-q", "--verify", "HEAD"])
         guard head.exitCode == 0 else {
             delegate?.reportError("amend: no commits yet")
             return
@@ -905,17 +857,29 @@ class GitPanelWindow: Window {
             (ref: "REVERT_HEAD", name: "revert"),
         ]
         for op in blockingOperations
-        where Shell.git(["rev-parse", "-q", "--verify", op.ref], workDir: workDir).exitCode == 0 {
+        where await git.run(["rev-parse", "-q", "--verify", op.ref]).exitCode == 0 {
             delegate?.reportError("amend: finish the \(op.name) first (c concludes it)")
             return
         }
-        delegate?.requestCommitMessage(prefill: lastCommitMessage(), amend: true,
-                                       amendTarget: head.stdout.prefix(7).trimmingCharacters(in: .whitespaces))
+        openCommit(amend: true,
+                         amendTarget: head.stdout.prefix(7).trimmingCharacters(in: .whitespaces),
+                         prefill: await git.commitMessage() ?? "", shown: shown)
+    }
+
+    /// Opens the commit editor with the message a fetch brought. The fetch
+    /// took time: a panel closed meanwhile must not pop it up late — the
+    /// panel must be shown as it was when the key was pressed.
+    private func openCommit(amend: Bool, amendTarget: String, prefill: String, shown: Bool) {
+        guard visible == shown else { return }
+        delegate?.requestCommitMessage(prefill: prefill, amend: amend, amendTarget: amendTarget)
     }
 
     /// Notifies the app that a discard rewrote a working-tree file — a
     /// clean editor tab for it reloads from disk (see
-    /// `Application.fileChangedOnDisk`).
+    /// `Application.fileChangedOnDisk`). The repository is not read for
+    /// it there: every action that comes here ends on `refreshed()`, and
+    /// that one reading carries the reloaded tab (one trigger, one
+    /// reading).
     private func notifyBufferReload(_ repoRelativePath: String) {
         delegate?.fileChangedOnDisk(absolutePath(repoRelativePath))
     }
@@ -961,7 +925,8 @@ class GitPanelWindow: Window {
     }
 
     /// Rebuilds the status list from the data arrays — the single
-    /// composition point, called after parseStatus. Both the
+    /// composition point, called once they change (a status landing,
+    /// an open). Both the
     /// selection and the visual anchor are re-resolved through one
     /// shared pure policy (`SectionedListSelection`, SwimCore —
     /// tested): a position follows its entry within its section and
@@ -1023,28 +988,33 @@ class GitPanelWindow: Window {
         return section.items[pos.row]
     }
 
-    /// Returns from the diff view to the status list; called when the
-    /// panel is reopened so a diff left open at close time (`:q`, Ctrl+X)
-    /// does not show stale content.
+    /// Returns from the diff view to the status list — the one way the
+    /// view closes, whoever closes it: a reopened panel (a diff left open
+    /// at close time must not show stale content), a refresh that found
+    /// the view no longer applies (`reloadOpenDiff`), a diff that came
+    /// back empty, a deleted untracked file. The list is met in menu
+    /// mode: a visual range belonged to the diff that is gone.
     func closeDiffView() {
         guard showDiff else { return }
         showDiff = false
+        mode = .menu
         diffCursorRow = 0
         diffScrollOffset = 0
         dirty = true
     }
 
-    /// Re-requests an open FILE diff after a status refresh — the
+    /// Re-requests an open FILE diff after a status landing — the
     /// index or worktree may have changed under it (branch switch,
-    /// pull, terminal command). Skipped when a diff was requested
-    /// later than this refresh began (the request clock orders the two
-    /// pipelines): that diff is by definition fresher — a hunk action
-    /// re-ran it right after triggering the refresh, or the user
-    /// opened one while the refresh was in flight. A diff that comes
-    /// back empty (the file became clean) closes itself in poll().
-    private func reloadOpenDiff(afterRefresh serial: Int) {
-        guard showDiff, !diffPath.isEmpty,
-              diffRequestSerial <= serial else { return }
+    /// pull, terminal command). Called only for a diff older than the
+    /// status request that landed: the landing compares the manager's
+    /// generation with the one this diff stamped itself with, and a
+    /// diff asked for while the request was in flight is by definition
+    /// fresher — a hunk action re-ran it right after triggering the
+    /// refresh, or the user opened one while the refresh was running. A
+    /// diff that comes back empty (the file became clean) closes itself
+    /// when it lands.
+    private func reloadOpenDiff() {
+        guard showDiff, !diffPath.isEmpty else { return }
         // An untracked file gone from the fresh status cannot be
         // diffed: `--no-index` answers with an access error (not an
         // empty diff), which the empty-diff auto-close would never
@@ -1056,92 +1026,64 @@ class GitPanelWindow: Window {
         runDiff(for: diffPath, staged: diffStaged, untracked: diffUntracked)
     }
 
-    func refresh() {
-        guard !workingDirectory.isEmpty else { return }
-        isRefreshing = true
+    /// A fresh status landed — the manager told the application, the
+    /// application tells the panel, shown or hidden (an action of the
+    /// panel may be waiting on it): the list is rebuilt from it, and an
+    /// open diff is re-requested against it.
+    func gitStatusDidChange() {
+        guard let git else { return }
+        isOpenLoading = false
+        stagedFiles = git.status.staged
+        unstagedFiles = git.status.unstaged
+        untrackedFiles = git.status.untracked
+        rebuildStatusList()
+        // The status may describe a world that changed under an open
+        // diff (branch switch, pull, terminal command) — re-request it
+        // instead of showing stale lines. Only a diff older than this
+        // status request: one asked for while the request was already
+        // running (the stamps are equal) is fresher than its landing by
+        // definition. Not for an action that waits for this landing: a
+        // hunk action re-requests its diff itself, and the same diff is
+        // not loaded twice. Nor for a hidden panel: a reopen closes the
+        // diff view anyway, so the re-request would be spent on a screen
+        // nobody sees.
+        if refreshWaiter == nil, diffGitGeneration != git.generation, visible {
+            reloadOpenDiff()
+        }
         dirty = true
+        delegate?.requestRender()
+        // An action that asked for this refresh is waiting to end on it.
+        refreshWaiter?.resume()
+        refreshWaiter = nil
+    }
 
-        requestSerial &+= 1
-        let serial = requestSerial
-        let workDir = workingDirectory
-        gitTask.start { [workDir, serial] in
-            GitRefreshResult(
-                branch: Shell.git(["rev-parse", "--abbrev-ref", "HEAD"], workDir: workDir).stdout.trimmingCharacters(in: .whitespacesAndNewlines),
-                repoRoot: Shell.git(["rev-parse", "--show-toplevel"], workDir: workDir).stdout.trimmingCharacters(in: .whitespacesAndNewlines),
-                // -z: NUL-separated entries with raw (unquoted, unescaped)
-                // paths — Cyrillic and other non-ASCII paths stay intact.
-                statusOutput: Shell.git(["status", "--porcelain", "-z"], workDir: workDir).stdout,
-                requestSerial: serial
-            )
+    /// Who waits for the status landing (an action, see `refreshed()`).
+    private var refreshWaiter: CheckedContinuation<Void, Never>?
+
+    /// Asks the manager to re-read the repository and returns once the
+    /// fresh status has landed. A key's action ends here: the window
+    /// takes keys again only on the fresh list, and the next key acts on
+    /// what the action changed.
+    private func refreshed() async {
+        guard let git else { return }
+        git.refresh()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            refreshWaiter = continuation
         }
     }
 
-    override func poll() {
-        var anyUpdate = false
-
-        if let result = gitTask.consume() {
-            isRefreshing = false
-            isOpenLoading = false
-            currentBranch = result.branch.hasPrefix("fatal") ? "not a git repo" : result.branch
-            if !result.repoRoot.isEmpty, !result.repoRoot.hasPrefix("fatal") {
-                repoRoot = result.repoRoot
-            }
-            parseStatus(result.statusOutput)
-            rebuildStatusList()
-            // The refresh may describe a world that changed under an
-            // open diff (branch switch, pull, terminal command) —
-            // re-request it instead of showing stale lines.
-            reloadOpenDiff(afterRefresh: result.requestSerial)
-            anyUpdate = true
-        }
-
-        if isDiffLoading, let lines = diffTask.consume() {
-            diffLines = lines
-            diffHunks = parseHunks()
-            parseDiffGutter()
-            isDiffLoading = false
-            if diffLines.isEmpty { showDiff = false; mode = .menu }
-            anyUpdate = true
-        }
-
-        if anyUpdate {
-            dirty = true
-            delegate?.requestRender()
-        }
-    }
-
-    /// Parses `git status --porcelain -z` through the shared SwimCore
-    /// `Porcelain` parser (NUL fields, raw paths, rename/copy orig-path
-    /// consumption) into the panel's staged/unstaged/untracked lists.
-    private func parseStatus(_ output: String) {
-        stagedFiles = []; unstagedFiles = []; untrackedFiles = []
-        for entry in Porcelain.parse(output) {
-            if entry.x != " " && entry.x != "?" {
-                stagedFiles.append(GitFileStatus(
-                    status: String(entry.x), filePath: entry.path, staged: true,
-                    origPath: entry.x == "R" || entry.x == "C" ? entry.origPath : nil))
-            }
-            if entry.y != " " && entry.y != "?" {
-                unstagedFiles.append(GitFileStatus(
-                    status: String(entry.y), filePath: entry.path, staged: false, origPath: nil))
-            }
-            if entry.x == "?" && entry.y == "?" {
-                untrackedFiles.append(GitFileStatus(
-                    status: "?", filePath: entry.path, staged: false, origPath: nil))
-            }
-        }
-    }
-
-}
-
-extension GitPanelWindow: SpinnerWindow {
-    // Two wait states, one conformance (the old two Application
-    // branches net the same): a refresh shows no spinner — the tick
-    // only keeps the idle loop alive so pollWindows consumes landed
-    // results — while a diff load animates its spinner.
-    var spinnerActive: Bool { visible && (isRefreshing || isDiffLoading) }
-    func tickSpinner() {
-        if isDiffLoading { diffSpinner.tick() }
+    /// The file diff's result — only while this diff is the one loading.
+    private func diffLanded(_ lines: [Substring]) {
+        guard isDiffLoading else { return }
+        diffLines = lines
+        diffHunks = parseHunks()
+        parseDiffGutter()
+        diffWait.end()
+        // A diff that comes back empty (the file became clean) closes
+        // itself when it lands.
+        if diffLines.isEmpty { closeDiffView() }
         dirty = true
+        delegate?.requestRender()
     }
+
 }

@@ -52,7 +52,7 @@ public enum Porcelain {
 /// worktree column change outranks the index (orange) — the unstaged
 /// edit is the state the user would save next. Nil for shapes with
 /// nothing to color.
-public enum GitChangeClass: Equatable {
+public enum GitChangeClass: Equatable, Sendable {
     case added
     case staged
     case unstaged

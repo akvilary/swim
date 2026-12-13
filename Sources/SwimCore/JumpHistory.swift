@@ -1,11 +1,14 @@
 /// The `gb` stack — pre-jump positions of the JUMPS a window made
 /// (gd, search results, `:N`, counted Ngg/NG), LIFO, capped (the
 /// oldest dropped). Pure state: the window owns an instance and the
-/// snapshot effects (EditorWindow.recordJumpPosition), the app owns
-/// the cross-file unwind (WindowDelegate.requestGoBack). The push
-/// doctrine lives at the call sites: push where the jump DECISION is
-/// made, never inside the unwind itself — gb pops then jumps, and a
-/// push there would ping-pong between two positions forever.
+/// record effects (EditorWindow.recordJumpPosition for the jumps that
+/// cannot be refused; EditorWindow.recordingJump for the app's
+/// cross-file jumps — the return point is pushed only once the jump
+/// happened), the app owns the cross-file unwind
+/// (WindowDelegate.requestGoBack). The push doctrine lives at the call
+/// sites: push only once the jump HAPPENED, never inside the unwind
+/// itself — gb pops then jumps, and a push there would ping-pong
+/// between two positions forever.
 public struct JumpHistory {
     public struct Entry: Equatable {
         public let path: String

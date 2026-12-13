@@ -1,6 +1,6 @@
 # Swim
 
-A Vim-like terminal text editor written in pure Swift with zero external dependencies. Works on macOS and Linux.
+A Vim-like terminal text editor written in Swift. Works on macOS and Linux. Every child process (git, the built-in terminal's commands, the language servers) runs through `swift-subprocess`, the Swift project's own process library — the editor's one dependency, with the path type it uses on Linux (`swift-system`).
 
 ![Theme: Tokyo Night Storm](https://img.shields.io/badge/theme-Tokyo%20Night%20Storm-blueviolet)
 
@@ -13,7 +13,7 @@ A Vim-like terminal text editor written in pure Swift with zero external depende
   - Semantic tokens via LSP (sourcekit-lsp, clangd, basedpyright, gopls, rust-analyzer, OmniSharp, bash-language-server)
   - Built-in tokenizer for Swift, C, C++, Python, Rust, Go, JS/TS
   - Fast JSON highlighting
-- **File explorer** (`Ctrl+E`) — sidebar with directory tree; file names colored by git status (new — green, fully staged — blue, unstaged changes — teal); per-type icons — Nerd Font glyphs with brand colors by default, `SWIM_ICONS=emoji` or `SWIM_ICONS=plain` for emoji or font-independent geometric sets
+- **File explorer** (`Ctrl+E`) — sidebar with directory tree; file names colored by git status (new — green, fully staged — blue, unstaged changes — teal); it follows the disk: files created, removed or renamed outside appear on their own — with their git coloring — when you come back to the editor or a command ends, and a file saved for the first time is listed at once; per-type icons — Nerd Font glyphs with brand colors by default, `SWIM_ICONS=emoji` or `SWIM_ICONS=plain` for emoji or font-independent geometric sets
 - **Git panel** (`Ctrl+G`) — staged/unstaged files, diff with color highlighting
 - **Git log** (`Ctrl+U`, or `:log`) — paged commit history of the current branch; `Enter` opens the commit's read-only diff, `y`/`Y` copy the hash / the full message, `i` live-searches messages (case-insensitive, literal), `f` finds by hash prefix; more pages load as you scroll
 - **Branch picker** (`Ctrl+B`) — opens on the branch list; `Enter` switches, `Ctrl+Enter` switches and pulls, `a` creates a new branch (`git switch -c`; characters git forbids in a ref name — space, `~ ^ : ? * [\`, controls — are silently dropped from typing, pasting and the filter seed, the full name is still checked by git on Enter), `m` merges (`side --no-ff` — name plus pass-through args; conflicts offer keep / ours / theirs / abort), `d`/`D` deletes local / local+remote, `i` live-filters — the filter also finds remote branches fetched but not yet checked out (Enter creates the local tracking branch)
@@ -21,7 +21,7 @@ A Vim-like terminal text editor written in pure Swift with zero external depende
 - **Project search** (`Ctrl+F`) — recursive file search, results as a tree from the working-directory root; **advanced search** (`Ctrl+Shift+F`, or `a` in the search window) asks three questions before running — the query, file extensions (a comma list like `swift,md`, empty = all), case sensitivity (`y` = case-sensitive, plain Enter = insensitive); the query line, hints and the results plate span the full terminal width (the tree/preview split sits below them); `Esc` in the input always backs out to the menu view — never closing the window (a second `Esc` closes). The `Ctrl+Shift+F` hotkey needs a key-modifier terminal (WezTerm, iTerm2, foot, xterm, kitty, Alacritty ≥ 0.13) that doesn't claim the combo itself — Ghostty does, so there it's `Esc` then `a`
 - **Built-in terminal** (`Ctrl+T`) — run shell commands inside the editor: the prompt is the last line of the scrollback, arrows scroll the output, `Ctrl+Left/Right` recalls commands, `Tab` completes paths; `cd` and `clear` are handled by the window itself
 - **Bracketed paste** — text from the system clipboard lands verbatim in every mode (insert at the cursor, normal like `p`, visual replaces the selection); tabs in pasted text follow the file's indent policy, and the command line / filters accept single-line paste
-- **External file changes** — open buffers follow the disk: on returning to swim (terminal focus reporting) or after any command, clean buffers silently reload what an agent, formatter or `sed -i` wrote; unsaved edits always outrank the disk, and `:w` on a file that changed under you asks first (vim's W12). In tmux enable `set -g focus-events on`; macOS Terminal.app sends no focus events — the remaining triggers still cover it
+- **External file changes** — open buffers follow the disk: on returning to swim (terminal focus reporting) or after any command, clean buffers silently reload what an agent, formatter or `sed -i` wrote; unsaved edits always outrank the disk, and `:w` on a file that changed under you asks first (vim's W12). The same moments bring in what changed around them: a branch switched or a commit made in another terminal is read on returning (one cheap `rev-parse` when nothing moved), and the explorer lists again the directories that changed. In tmux enable `set -g focus-events on`; macOS Terminal.app sends no focus events — the remaining triggers still cover it
 - **Full UTF-8 support** — Cyrillic, CJK, emoji
 - **Tokyo Night Storm theme** — RGB everywhere; on terminals without truecolor the palette degrades to the nearest 256/16 colors instead of breaking, and `NO_COLOR` is honored (highlights fall back to reverse video)
 - **Status bar** — mode, filename, file type, encoding, cursor position
@@ -83,6 +83,8 @@ present; without one, clangd falls back per language family (C++ files get
 
 ## Install
 
+**Requirements:** macOS 13 or newer; Linux x86_64 with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, RHEL 9+, Amazon Linux 2023). Older distributions build from source (below).
+
 **macOS / Linux (curl):**
 
 ```bash
@@ -101,9 +103,13 @@ Custom install path:
 curl -fsSL https://raw.githubusercontent.com/akvilary/swim/main/install.sh | DESTDIR=~/.local/bin bash
 ```
 
+The installer verifies the archive against the checksum published with the release before it installs anything, and uses `sudo` only when the destination needs it.
+
+On macOS the archive holds one small library beside the binary, `libswiftCompatibilitySpan.dylib`: macOS 13–15 do not carry it in the system (macOS 26 does), and the editor's process library needs it. Keep the two together when installing by hand — the binary looks for the library next to itself.
+
 The installer also drops **Symbols Nerd Font Mono** (a small icon-glyph font) into your user fonts directory — the file explorer's icons come from it when your terminal's main font lacks them (terminals pick it up through their own font fallback; no terminal settings are touched). Skip with `--no-font`; explorer icons then need `SWIM_ICONS` or a Nerd Font you already have.
 
-**Build from source** — any Swift toolchain **6.0 or newer** builds the project (the floor is `swift-tools-version` in Package.swift, which SwiftPM enforces as "this or later" — 6.2.4 and 6.4.1 are both verified). The repo pins no exact toolchain: [swiftly](https://www.swift.org/install/) simply uses your default inside the repo.
+**Build from source** — a Swift toolchain **6.2 or newer** builds the project (the floor is `swift-tools-version` in Package.swift, which SwiftPM enforces as "this or later"; it is `swift-subprocess`'s own floor — 6.3 on Xcode 26.6 and 6.4.3 are both verified). On macOS that means Xcode 26 or newer. The two dependencies are fetched by SwiftPM and pinned in `Package.resolved`. The repo pins no exact toolchain: [swiftly](https://www.swift.org/install/) simply uses your default inside the repo. `build.sh` installs the result to `/usr/local/bin/swim` — the installer's destination, on sudo's secure path, so `sudo swim` works out of the box (sudo is used only when the destination needs it); `DESTDIR=~/.local/bin bash build.sh` keeps a user-prefix install without sudo.
 
 Linux (Ubuntu / Pop!_OS / RHEL / Fedora):
 
@@ -114,14 +120,16 @@ tar zxf swiftly-$(uname -m).tar.gz
 bash build.sh
 ```
 
-`<platform>`: `ubuntu22.04`, `ubuntu24.04`, `rhel9`, `ubi9`, `fedora39`, ... — omit the flag on stock distros (auto-detected); Pop!_OS needs it spelled out (`ubuntu22.04`) since swiftly does not recognize `ID=pop`. The resulting binary links only system libraries (`--static-swift-stdlib`) and runs on any glibc-compatible distro.
+`<platform>`: `ubuntu22.04`, `ubuntu24.04`, `rhel9`, `ubi9`, `fedora39`, ... — omit the flag on stock distros (auto-detected); Pop!_OS needs it spelled out (`ubuntu22.04`) since swiftly does not recognize `ID=pop`. The resulting binary links only system libraries (`--static-swift-stdlib`) and runs on any distro with the building machine's glibc or newer.
 
 macOS:
 
 ```bash
-xcode-select --install   # or install Xcode; swiftly works here too
+xcode-select --install   # Xcode 26's command line tools (macOS 26) — or Xcode 26 itself
 bash build.sh
 ```
+
+On macOS 13–15 such a binary needs `libswiftCompatibilitySpan.dylib`, which Xcode 26 provides on the machine it was built on: it runs there. To install on another Mac, use the release archive, which carries the library.
 
 ## Usage
 
@@ -129,6 +137,44 @@ bash build.sh
 swim              # Open empty buffer
 swim <file>       # Open file
 ```
+
+### Running as root (`sudo swim`)
+
+`sudo swim /etc/nginx/nginx.conf` edits root-owned files directly.
+Sudo elevates **file access only** — everything else stays yours: git
+reads your `~/.gitconfig` (commits carry your identity), LSP servers
+resolve from your home (`~/.cargo/bin/…`, `~/.local/bin/…`), the
+embedded terminal's `cd` lands in your home. A red `root` badge in
+the status bar marks the session.
+
+What the session does for you (ADR 0005 for the full record):
+
+- **Saves preserve the file's owner, group and mode** — editing
+  `root:www-data 0640` leaves it exactly that (this holds for normal
+  runs too: a `0600` file no longer drops to the umask default, and
+  symlinks are written through, not replaced).
+- **Git sees root's configuration and yours** — a session-scoped
+  config includes your real `~/.gitconfig` under the elevated HOME
+  (the file itself is never modified). Which repositories git trusts
+  stays git's own rule: yours and root's, never another account's.
+- **Caches stay root's** (`/root/.cache`), so the session leaves no
+  root-owned files in your `~/.cache`.
+
+Caveats worth knowing:
+
+- The binary must be on sudo's `secure_path` for `sudo swim` to resolve — both the installer and `build.sh` put it in `/usr/local/bin`; a `DESTDIR=~/.local/bin` build needs the path spelled out (`sudo ~/.local/bin/swim`).
+- `sudo` strips `COLORTERM` — for truecolor, run
+  `sudo COLORTERM=truecolor swim` (no `-E` needed).
+- A repository owned by another account is refused ("dubious
+  ownership"), and that is deliberate: `sudo swim` inside an untrusted
+  tree must not run that tree's git configuration as root. If you
+  really need one, name it in root's gitconfig
+  (`sudo git config --global --add safe.directory <path>`).
+- For **your own repositories** prefer `sudoedit`
+  (`SUDO_EDITOR=swim sudoedit <file>`): swim is stateless (no swap,
+  no backup files), so sudoedit's copy-back flow fits it perfectly —
+  and a root-run commit would otherwise leave root-owned `.git`
+  files behind. `sudo swim` is for the root-owned files themselves.
 
 ### Key bindings
 
@@ -171,7 +217,7 @@ swim <file>       # Open file
 - `:wq` — save and close the editor tab
 - `:q!` — force close
 - `:qa` — quit the app
-- `:e <path>` — open file (reveals a hidden editor)
+- `:e <path>` — open file (reveals a hidden editor); a directory is refused: `"…" is a directory` (vim's E502 text)
 - `:terminal` / `:term` / `:sh` — open the built-in terminal
 - `:log` — open the git log window
 - `:s/pat/rep/[gic]` — substitute (vim-magic regex: `\(…\)` groups with `\1`–`\9` back references; flags: `g` — every occurrence in a line, `i` — ignore case, `c` — confirm each with `y/n/a/q/l`); the scope: the whole buffer by default, `'<,'>` — the selection (`s` in any visual mode prefills it; a Ctrl+V block restricts matches to the rectangle), or an explicit line range `:N[,M]s/…`, `:.,$s`, `:5,+2s`, `:+3s`
@@ -199,23 +245,33 @@ Sources/Swim/
 │   ├── Terminal.swift       # Low-level terminal I/O
 │   ├── EditorBuffer.swift   # Buffer state + tab manager
 │   ├── Input.swift          # Key parsing
-│   ├── Shell.swift          # Subprocess runner (git, which)
-│   ├── InteractiveShell.swift # Interactive subprocess (credential prompts)
-│   └── BackgroundTask.swift # Background job with thread-safe result
+│   ├── Shell.swift          # One-shot commands (git, `/bin/sh -c`), awaited — through swift-subprocess
+│   ├── ChildProcess.swift   # How every child starts: the editor's policy over the process library
+│   ├── InteractiveShell.swift # A git command that asks for credentials (credential prompts as events)
+│   ├── BackgroundTask.swift # Restartable background work, its result delivered as an event
+│   └── InputReader.swift    # The keyboard on its own thread, keys as a stream
 ├── Window/
 │   ├── EditorWindow.swift       # Editor with modes
 │   ├── TabBarWindow.swift       # Tab bar above the editor
-│   ├── FileExplorerWindow.swift # File explorer
+│   ├── FileExplorerWindow.swift # File explorer (listings land as events)
+│   ├── SpinnerWait.swift   # The animated wait: a timer only while something spins
 │   ├── GitPanelWindow.swift     # Git panel
 │   ├── SearchResultsWindow.swift # Project search
 │   ├── PreviewWindow.swift      # File preview (search space)
 │   ├── CommandWindow.swift      # Long git command output (pull/push)
 │   ├── TerminalWindow.swift     # Built-in terminal
 │   └── StatusBarWindow.swift    # Status bar
-└── LSP/
-    ├── LSPClient.swift      # Multi-server LSP client (see ARCHITECTURE.md for the server list)
-    ├── LSPServerSetup.swift # Per-server post-start behavior beyond launch data
-    └── LSPProtocol.swift    # LSP data types
+├── LSP/
+│   ├── LSPClient.swift      # Multi-server LSP client: the protocol as main-actor state (see ARCHITECTURE.md for the server list)
+│   ├── LSPTransport.swift   # The server process as two streams (swift-subprocess)
+│   ├── LSPWire.swift        # The wire format as pure functions (frames in, frames out)
+│   └── LSPServerSetup.swift # Per-server post-start behavior beyond launch data
+└── Git/
+    └── GitManager.swift     # The one owner of the repository state and the one door to git (ADR 0007): the status, then the decorations riding its landing
+Package.resolved             # The two dependencies, pinned
+scripts/verify/              # End-to-end checks on a real pty (python3, stdlib only)
+├── gd_matrix.py             # A late `gd` answer: 17 scenarios, real binary, fake language server
+└── ui_matrix.py             # What the user sees under real keys: 32 scenarios (resize, SIGTERM, results without a key, ordering under real timing…)
 ```
 
 ## License

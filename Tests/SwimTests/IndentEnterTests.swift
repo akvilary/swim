@@ -11,6 +11,7 @@ import Testing
 /// inside leading whitespace preserves the cursor's column, a split
 /// before a trailing "{" adds no level). [No Name] geometry:
 /// shiftWidth 4, tabWidth 4.
+@MainActor
 struct IndentEnterTests {
 
     /// A window over synthetic content (one line, or lines joined by

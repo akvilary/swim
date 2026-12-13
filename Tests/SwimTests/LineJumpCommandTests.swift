@@ -6,6 +6,7 @@ import Testing
 /// are ONE operation — gb snapshot, line clamp, ~1/3 reveal. The
 /// uncounted gg/G keep the plain edge clamp and record nothing.
 /// Geometry 80×31 → contentHeight 31, 1/3 floor 10.
+@MainActor
 struct LineJumpCommandTests {
 
     // MARK: - :N

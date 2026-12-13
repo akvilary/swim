@@ -1,6 +1,7 @@
 import Foundation
 import SwimCore
 
+@MainActor
 class StatusBarWindow: Window {
     /// The window whose mode and command line are presented — the command
     /// owner while a command is being typed, else the focused window.
@@ -9,15 +10,19 @@ class StatusBarWindow: Window {
     /// the source, no per-window wiring.
     weak var commandSource: Window?
 
-    var branch: String?
-    var branchAdded = 0
-    var branchDeleted = 0
-    var fileAdded = 0
-    var fileDeleted = 0
+    /// The repository state the bar shows — the branch and the line
+    /// counts are read from it at every update, never stored here: the
+    /// bar cannot show a branch the panel and the log do not.
+    var git: GitManager?
+
     var cursorLine: Int = 0
     var cursorCol: Int = 0
     var totalLines: Int = 0
     var fileType: String = ""
+    /// An elevated session (sudo) — set once by Application at startup
+    /// (the RootContext detect), never per-frame: the elevation state
+    /// cannot change mid-session.
+    var isRootSession = false
     /// Command-line caret column inside the status bar while a command is
     /// being typed (nil otherwise) — computed with the center layout; the
     /// real terminal cursor (insert-mode bar) is placed there by the
@@ -74,6 +79,13 @@ class StatusBarWindow: Window {
 
         clear()
 
+        // The git figures, as of the manager's last landing.
+        let branch = git?.branch
+        let branchAdded = git?.added ?? 0
+        let branchDeleted = git?.deleted ?? 0
+        let fileAdded = git?.fileAdded ?? 0
+        let fileDeleted = git?.fileDeleted ?? 0
+
         for (i, c) in modeLabel.enumerated() {
             if i < width {
                 setCell(0, i, Cell.colored(c, fg: Theme.bgDark, bg: modeBgColor, bold: true))
@@ -86,6 +98,10 @@ class StatusBarWindow: Window {
         // below). Groups joined by uniform single spaces, one space
         // padding on each side.
         var rightGroups: [(text: String, fg: Color)] = []
+        // The root badge leads the right block, red like an error —
+        // an elevated session is a warning-grade fact, and the one
+        // persistent signal of it.
+        if isRootSession { rightGroups.append(("root", fg: Theme.red)) }
         if !fileType.isEmpty { rightGroups.append((fileType, fg: Theme.fgDark)) }
         if fileAdded > 0 || fileDeleted > 0 {
             if fileAdded > 0 { rightGroups.append(("+\(fileAdded)", fg: Theme.green)) }
@@ -191,6 +207,20 @@ class StatusBarWindow: Window {
                 col += w
             }
         }
+    }
+
+    /// Which transient error the bar shows — a rule, so it is pinned
+    /// without an Application. The app-wide slot (the main editor's
+    /// `lastError`: every `reportError`, the commit flow's own
+    /// refusals, `:qa`'s) is the fallback; the commit editor's OWN
+    /// error wins while it has focus — it owns its command line, and a
+    /// refused `:e` there was never shown before. Neither slot is
+    /// stale across keys (Application clears both on every key).
+    /// Known limit: should both slots ever be set at once, the commit
+    /// editor's error hides the app one until the next key — no single
+    /// key reaches both today.
+    static func routedError(commitFocused: Bool, commitError: String?, appError: String?) -> String? {
+        commitFocused ? (commitError ?? appError) : appError
     }
 
     override func cursorRenderInfo() -> CursorRenderInfo? {

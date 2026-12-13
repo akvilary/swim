@@ -9,6 +9,7 @@ import SwimCore
 /// window's caret offset, nil past the window edge — the same
 /// numbers `drawInputRow` draws from, pinned here so the drawn text
 /// and the rendered caret can never drift apart.
+@MainActor
 struct InputRowCaretTests {
 
     private func makeWindow(width: Int) -> Window {

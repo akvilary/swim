@@ -6,7 +6,7 @@ import Foundation
 #endif
 import SwimCore
 
-let version = "0.1.35"
+let version = "0.1.36"
 
 if CommandLine.arguments.contains("--version") || CommandLine.arguments.contains("-v") {
     print("swim \(version)")
@@ -24,19 +24,31 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     exit(0)
 }
 
+// Root-session bootstrap: `sudo swim` elevates only FILE access —
+// home, git configuration/identity, LSP discovery and the terminal's
+// cd stay the invoking user's (RootSession for the model, ADR 0005
+// for the record). Must run BEFORE the first environment read below
+// (ColorSupport.detect) and before Application: UserHome and every
+// child spawn (git, /bin/sh, LSP servers) must see the adjusted
+// process. The defer unlinks the session git shim on the normal exit
+// path; a crash orphans it in /tmp — 0600, root-owned, non-secret
+// content, the same litter class as the never-unlinked askpass
+// helper.
+let rootContext = RootSession.bootstrap()
+defer { RootSession.teardown() }
+
 // Pipe-write policy, process-wide: a writer to a child's stdin must see
 // an error RETURN (EPIPE), never the SIGPIPE signal — a language server
-// or git dying mid-frame would otherwise kill the editor by default
-// disposition (probed: exit 141 even through a raw write(2) loop). Nothing
-// in Dispatch, Foundation's Process or Pipe installs this ignore on Linux
-// (probed: bit stays clear after all three) — when swim appeared to have
-// it, the disposition was inherited from the parent shell. Own it here,
-// before any pipe exists. Children inherit the ignore: pipelines in the
-// embedded terminal see EPIPE returns instead of signal death, the same
-// trade every editor on an SIGPIPE-ignoring runtime makes. The fatal
-// counterpart of this policy lives in PipeWriter: FileHandle.write
-// fatal-errors on any write error, so raw write(2) is the only usable
-// shape.
+// dying before a frame is written would otherwise kill the editor by
+// default disposition (probed: exit 141 even through a raw write(2) loop).
+// Nothing in Dispatch or the process library installs this ignore on
+// Linux (probed: the bit stays clear) — when swim appeared to have it,
+// the disposition was inherited from the parent shell. Own it here,
+// before any pipe exists: swift-subprocess writes with raw write(2) loops
+// and relies on the caller for this (its own test suite ignores the
+// signal for the same reason). Children do NOT inherit it: the library
+// resets every signal disposition in the child, so a pipeline in the
+// embedded terminal ends by SIGPIPE the way it would in any shell.
 signal(SIGPIPE, SIG_IGN)
 
 // The terminal's color capability, process-wide: the theme is RGB,
@@ -63,5 +75,5 @@ IconSet.tier = IconTier.resolve(
 )
 
 let filePath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : nil
-let app = Application(filePath: filePath)
-app.run()
+let app = Application(filePath: filePath, rootContext: rootContext)
+await app.run()

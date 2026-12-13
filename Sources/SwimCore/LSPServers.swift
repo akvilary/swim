@@ -75,22 +75,41 @@ public enum LSPServers {
     public struct Spec: Sendable, Equatable {
         public let key: String
         public let command: String
-        public let paths: [String]
+        /// Fixed, system-wide candidate paths — user-independent.
+        public let systemPaths: [String]
+        /// Home-scoped candidates as suffixes of a home directory
+        /// (leading slash included, e.g. "/.cargo/bin/rust-analyzer").
+        /// The table deliberately carries NO home of its own: the App
+        /// seam supplies it through `paths(home:)`. The natural
+        /// spelling — `NSHomeDirectory()` — resolves the REAL uid's
+        /// passwd entry (probed: deaf to $HOME), so a `sudo` run would
+        /// bake /root into this `static let` and the invoking user's
+        /// binaries would silently vanish from discovery.
+        public let homeSuffixes: [String]
         public let arguments: [String]
         public let fallbackFlags: [String]
         public let behavior: Behavior
         public let languages: [Language]
 
-        public init(key: String, command: String, paths: [String],
+        public init(key: String, command: String, systemPaths: [String],
+                    homeSuffixes: [String],
                     arguments: [String] = [], fallbackFlags: [String] = [],
                     behavior: Behavior = .none, languages: [Language]) {
             self.key = key
             self.command = command
-            self.paths = paths
+            self.systemPaths = systemPaths
+            self.homeSuffixes = homeSuffixes
             self.arguments = arguments
             self.fallbackFlags = fallbackFlags
             self.behavior = behavior
             self.languages = languages
+        }
+
+        /// The full candidate list for a home directory: system-wide
+        /// paths first, then the home-scoped suffixes appended to the
+        /// given home.
+        public func paths(home: String) -> [String] {
+            systemPaths + homeSuffixes.map { home + $0 }
         }
 
         /// The wire form of this row's server-specific initialize
@@ -102,74 +121,83 @@ public enum LSPServers {
         }
     }
 
-    /// The clangd candidate paths — shared by the C family's two rows
-    /// (one binary, per-family fallback), so the discovery list exists
-    /// once and cannot drift between the rows.
-    private static let clangdPaths: [String] = [
+    /// The clangd candidates — shared by the C family's two rows (one
+    /// binary, per-family fallback), so the discovery list exists once
+    /// and cannot drift between the rows. System-wide entries and
+    /// home-scoped suffixes (joined to the caller's home by
+    /// `Spec.paths(home:)`).
+    private static let clangdSystemPaths: [String] = [
         "/usr/bin/clangd",
         "/usr/local/bin/clangd",
         "/home/linuxbrew/.linuxbrew/bin/clangd",
         "/opt/homebrew/bin/clangd",
-        NSHomeDirectory() + "/.local/bin/clangd",
     ]
+
+    private static let clangdHomeSuffixes: [String] = ["/.local/bin/clangd"]
 
     public static let all: [Spec] = [
         Spec(
             key: "swift",
             command: "sourcekit-lsp",
-            paths: [
+            systemPaths: [
                 "/usr/bin/sourcekit-lsp",
                 "/usr/local/bin/sourcekit-lsp",
                 "/home/linuxbrew/.linuxbrew/bin/sourcekit-lsp",
-                NSHomeDirectory() + "/.swiftenv/shims/sourcekit-lsp",
+                "/opt/homebrew/bin/sourcekit-lsp",
+                // Xcode's own: macOS carries the server inside its
+                // Command Line Tools, not on PATH.
+                "/Library/Developer/CommandLineTools/usr/bin/sourcekit-lsp",
             ],
+            homeSuffixes: ["/.swiftenv/shims/sourcekit-lsp"],
             languages: [Language(extensions: ["swift"], languageId: "swift")]
         ),
         Spec(
             key: "csharp",
             command: "omnisharp",
-            paths: [
+            systemPaths: [
                 "/usr/bin/omnisharp",
                 "/usr/local/bin/omnisharp",
-                NSHomeDirectory() + "/.dotnet/tools/omnisharp",
             ],
+            homeSuffixes: ["/.dotnet/tools/omnisharp"],
             arguments: ["-lsp"],
             languages: [Language(extensions: ["cs", "csx"], languageId: "csharp")]
         ),
         Spec(
             key: "go",
             command: "gopls",
-            paths: [
+            systemPaths: [
                 "/usr/bin/gopls",
                 "/usr/local/bin/gopls",
                 "/home/linuxbrew/.linuxbrew/bin/gopls",
                 "/opt/homebrew/bin/gopls",
-                NSHomeDirectory() + "/go/bin/gopls",
             ],
+            homeSuffixes: ["/go/bin/gopls"],
             languages: [Language(extensions: ["go"], languageId: "go")]
         ),
         Spec(
             key: "rust",
             command: "rust-analyzer",
-            paths: [
+            systemPaths: [
                 "/usr/bin/rust-analyzer",
                 "/usr/local/bin/rust-analyzer",
                 "/home/linuxbrew/.linuxbrew/bin/rust-analyzer",
                 "/opt/homebrew/bin/rust-analyzer",
-                NSHomeDirectory() + "/.cargo/bin/rust-analyzer",
             ],
+            homeSuffixes: ["/.cargo/bin/rust-analyzer"],
             languages: [Language(extensions: ["rs"], languageId: "rust")]
         ),
         Spec(
             key: "bash",
             command: "bash-language-server",
-            paths: [
+            systemPaths: [
                 "/usr/bin/bash-language-server",
                 "/usr/local/bin/bash-language-server",
                 "/home/linuxbrew/.linuxbrew/bin/bash-language-server",
                 "/opt/homebrew/bin/bash-language-server",
-                NSHomeDirectory() + "/.npm-global/bin/bash-language-server",
-                NSHomeDirectory() + "/.local/bin/bash-language-server",
+            ],
+            homeSuffixes: [
+                "/.npm-global/bin/bash-language-server",
+                "/.local/bin/bash-language-server",
             ],
             arguments: ["start"],
             languages: [Language(extensions: ["sh", "bash"], languageId: "shellscript")]
@@ -181,13 +209,13 @@ public enum LSPServers {
         Spec(
             key: "python",
             command: "basedpyright-langserver",
-            paths: [
+            systemPaths: [
                 "/usr/local/bin/basedpyright-langserver",
                 "/usr/bin/basedpyright-langserver",
                 "/home/linuxbrew/.linuxbrew/bin/basedpyright-langserver",
                 "/opt/homebrew/bin/basedpyright-langserver",
-                NSHomeDirectory() + "/.local/bin/basedpyright-langserver",
             ],
+            homeSuffixes: ["/.local/bin/basedpyright-langserver"],
             arguments: ["--stdio"],
             behavior: .pythonWorkspaceSettings,
             languages: [Language(extensions: ["py", "pyw", "pyi"], languageId: "python")]
@@ -206,13 +234,15 @@ public enum LSPServers {
         Spec(
             key: "c",
             command: "clangd",
-            paths: clangdPaths,
+            systemPaths: clangdSystemPaths,
+            homeSuffixes: clangdHomeSuffixes,
             languages: [Language(extensions: ["c"], languageId: "c")]
         ),
         Spec(
             key: "cpp",
             command: "clangd",
-            paths: clangdPaths,
+            systemPaths: clangdSystemPaths,
+            homeSuffixes: clangdHomeSuffixes,
             fallbackFlags: ["-std=c++20"],
             languages: [
                 Language(extensions: ["h", "cpp", "cc", "cxx", "hpp", "hxx"], languageId: "cpp"),
@@ -227,6 +257,42 @@ public enum LSPServers {
     /// defensive for future callers).
     public static func spec(forKey key: String) -> Spec? {
         all.first { $0.key == key }
+    }
+
+    /// The filesystem's answer to the lookup below: a regular file that
+    /// is executable (the test's `access(X_OK)` alone also passes a
+    /// searchable directory).
+    public static func isExecutableFile(atPath path: String) -> Bool {
+        PathResolver.isRegularFile(path) && FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    /// Where a row's server is, when it is installed: the first of the
+    /// row's candidates that is an executable file — the table's fixed
+    /// paths, then the home-scoped ones — else the first executable of
+    /// that name along `searchPath`. The PATH lookup every shell does is
+    /// done here in the process: no child to spawn for it, and nothing
+    /// that depends on a `which` being installed. Only absolute entries
+    /// of the path are searched; a relative one names a directory only
+    /// the caller's working directory could resolve. `isExecutable` is
+    /// the caller's view of the filesystem, which keeps the lookup a
+    /// pure function of its inputs.
+    public static func executable(for spec: Spec, home: String, searchPath: String,
+                                  isExecutable: (String) -> Bool) -> String? {
+        for path in spec.paths(home: home) {
+            if isExecutable(path) { return path }
+        }
+        return onPath(spec.command, searchPath: searchPath, isExecutable: isExecutable)
+    }
+
+    /// The first executable named `command` along a `:`-separated path.
+    public static func onPath(_ command: String, searchPath: String,
+                              isExecutable: (String) -> Bool) -> String? {
+        for directory in searchPath.split(separator: ":") {
+            guard directory.hasPrefix("/") else { continue }
+            let candidate = directory.hasSuffix("/") ? "\(directory)\(command)" : "\(directory)/\(command)"
+            if isExecutable(candidate) { return candidate }
+        }
+        return nil
     }
 
     /// The language entry covering the extension, with its server.

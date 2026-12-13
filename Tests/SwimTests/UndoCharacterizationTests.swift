@@ -6,6 +6,7 @@ import Testing
 /// migration must keep every pin here byte-identical — these are the
 /// proof of zero drift, not a wish list. Written against the flat
 /// (offset, deleted, inserted) action stacks.
+@MainActor
 struct UndoCharacterizationTests {
 
     @Test func xThenURestoresTextAndCursor() {

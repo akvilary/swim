@@ -78,4 +78,25 @@ public enum SearchScan {
         }
         return results
     }
+
+    /// ONE implementation of "read the file, match the spec, fingerprint
+    /// the read" — the project scan and the per-file refresh share it, so
+    /// the spec's parameters (query, case) cannot drift between the path
+    /// that found a file's matches and the path that re-reads it. Nil —
+    /// unreadable or deleted; the two callers own what that means (the
+    /// scan skips silently, the refresh drops the file's old results and
+    /// fingerprint). Pure file work, here rather than on the results
+    /// window: it runs on the scan task, never on the main actor.
+    public static func readAndMatch(path: String, spec: SearchSpec) -> (matches: [SearchResult], fingerprint: FileStamp)? {
+        guard let data = FileReader.data(at: path),
+              let content = String(data: data, encoding: .utf8) else { return nil }
+        let matches = matches(content: content, filePath: path, spec: spec)
+        // Readable but unstattable (deleted between the two calls):
+        // a synthetic now-stamp — the next freshness check sees it
+        // changed and re-reads; the old code's (data.count, Date())
+        // fallback, one shape.
+        let stamp = FileStamp.of(path)
+            ?? FileStamp(mtime: Date().timeIntervalSince1970, size: data.count)
+        return (matches, stamp)
+    }
 }

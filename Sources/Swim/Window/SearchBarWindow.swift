@@ -12,36 +12,21 @@ import SwimCore
 /// reserves rows 0-1 for the bar and the tree|preview split below
 /// never moves (the static search header — ADR 0004).
 ///
-/// Liveness is inherited, not built: `Space.update()` repaints every
-/// visible window on the key branch and on every spinner tick, and
-/// every landing re-renders through the nested `requestRender()` pass
-/// — the bar re-reads the source on each of those, so there is no
-/// cache to go stale. The bar is never focused (`Space.focusable()`
-/// filters it out — keys belong to the search window), holds no
-/// state, and drives no logic: a projection surface, exactly the way
-/// the status bar projects the command line. The scan's spinner
-/// animation is driven from HERE — the renderer owns the animation
-/// (the SpinnerWindow conformance): the source may be hidden (a
-/// preview maximize) while the bar still shows its glyph.
+/// Liveness is inherited, not built: every event repaints through
+/// `requestRender()`, and the bar re-reads the source on each of those,
+/// so there is no cache to go stale. The bar is never focused
+/// (`Space.focusable()` filters it out — keys belong to the search
+/// window), holds no state, and drives no logic: a projection surface,
+/// exactly the way the status bar projects the command line. The scan's
+/// spinner is the SOURCE's wait (`SpinnerWait`) animated on the bar's
+/// face: the source may be hidden (a preview maximize) while the bar
+/// still shows its glyph.
+@MainActor
 class SearchBarWindow: Window {
     /// The mirrored search window — the status bar's `commandSource`
     /// shape. Weak: the Application owns both for the process
     /// lifetime; headless tests hold the source strongly.
     weak var source: SearchResultsWindow?
-
-    // MARK: - SpinnerWindow (the renderer owns the animation)
-
-    var spinnerActive: Bool {
-        visible && (source?.isSearching ?? false)
-    }
-
-    func tickSpinner() {
-        // The spinner VALUE lives on the source (the plate's count
-        // line embeds its glyph); the tick advances it there. The
-        // source's own conformance is gone on purpose: a hidden
-        // source must not freeze the visible bar's animation.
-        source?.tickSpinner()
-    }
 
     // MARK: - Drawing
 
@@ -78,5 +63,3 @@ class SearchBarWindow: Window {
         return .insertCaret(row: y, col: x + col)
     }
 }
-
-extension SearchBarWindow: SpinnerWindow {}

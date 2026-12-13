@@ -1,6 +1,7 @@
 import SwimCore
 import Foundation
 
+@MainActor
 class EditorWindow: Window {
     let tabs = BufferManager()
 
@@ -370,8 +371,17 @@ class EditorWindow: Window {
 
     private func goToDefinition() {
         guard let buf = buffer else { return }
+        // The question names ITS OWN document, passed with it. A window
+        // without one — the scratch editors, which never take a file
+        // (CommitWindow closes both entries) — has nothing to look a
+        // symbol up in: refused here, where the fact lives, in this
+        // window's own error slot, and the app is never asked.
+        guard let path = filePath else {
+            lastError = "No file name"
+            return
+        }
         let charUtf16 = buf.utf16ColForCharIndex(line: cursorLine, charIndex: cursorCol)
-        delegate?.requestGoToDefinition(line: cursorLine, charUtf16: charUtf16)
+        delegate?.requestGoToDefinition(path: path, line: cursorLine, charUtf16: charUtf16)
     }
 
     /// This window's own gb stack (vim parity: the jump list belongs
@@ -381,13 +391,35 @@ class EditorWindow: Window {
     /// position".
     private var jumps = JumpHistory()
 
-    /// Snapshots the current position as a gb return target. Called by
-    /// the jump entries (:N, counted Ngg/NG here; gd and search-result
-    /// jumps from the app) — never by gb itself.
+    /// The current position as a gb return target — a VALUE: nothing
+    /// is pushed. Nil for an untitled buffer (no path to return to).
+    private func jumpSnapshot() -> JumpHistory.Entry? {
+        guard let path = filePath, let buf = buffer else { return nil }
+        return .init(path: path, line: cursorLine,
+                     colUtf16: buf.utf16ColForCharIndex(line: cursorLine, charIndex: cursorCol))
+    }
+
+    /// Records the current position as a gb return target, for the
+    /// jumps that cannot be refused (:N, counted Ngg/NG here) — never
+    /// by gb itself (it pops before it jumps).
     func recordJumpPosition() {
-        guard let path = filePath, let buf = buffer else { return }
-        jumps.push(.init(path: path, line: cursorLine,
-                         colUtf16: buf.utf16ColForCharIndex(line: cursorLine, charIndex: cursorCol)))
+        if let snapshot = jumpSnapshot() { jumps.push(snapshot) }
+    }
+
+    /// A RECORDING jump — the app's cross-file jumps (gd, a search-result
+    /// Enter) run through here with their jump as the closure. The return
+    /// point is captured as a value BEFORE anything moves and pushed only
+    /// once the jump happened: a refused target (a directory) touches the
+    /// stack not at all, so nothing is evicted at the cap and nothing
+    /// needs taking back. Returns the jump's own result (false —
+    /// refused). gb itself is not a recording jump: it pops before it
+    /// jumps.
+    @discardableResult
+    func recordingJump(_ jump: () -> Bool) -> Bool {
+        let origin = jumpSnapshot()
+        guard jump() else { return false }
+        if let origin { jumps.push(origin) }
+        return true
     }
 
     /// `gb` — pop this window's stack; the app owns the cross-file
@@ -420,32 +452,47 @@ class EditorWindow: Window {
     }
 
     /// Opens a file in a new tab (or switches to its existing tab).
-    /// Returns true when a new tab was created (LSP didOpen needed).
+    /// Returns false when the path was refused — a directory: the
+    /// error is in `lastError`, no tab changed. Never a phantom empty
+    /// tab named after it.
     @discardableResult
     func openFile(_ path: String) -> Bool {
-        let (_, isNew) = tabs.open(path: path)
-        activateCurrentTab()
-        return isNew
+        do {
+            try tabs.open(path: path)
+            activateCurrentTab()
+            return true
+        } catch {
+            lastError = error.message
+            return false
+        }
     }
 
     func newFile() {
         let current = tabs.active
         guard current.filePath != nil || current.modified || current.buffer.totalLength > 0 else { return }
-        let old = tabs.replaceCurrent(path: "") // "" normalizes to empty -> fresh [No Name]
+        let old = tabs.replaceCurrentWithUntitled()
         if let old { delegate?.bufferClosed(old) }
         activateCurrentTab()
     }
 
     /// `:e [file]` — replaces the current tab (vim semantics). When the target
-    /// is already open in another tab, switches there instead.
-    /// Returns the discarded buffer (caller sends LSP didClose), nil on switch.
+    /// is already open in another tab, switches there instead. A directory is
+    /// refused — `"… is a directory"` in the status bar (vim's E502 text
+    /// without the code), the current tab untouched: never a phantom empty
+    /// tab named after the directory. Returns the discarded buffer (caller
+    /// sends LSP didClose), nil on switch/refusal.
     @discardableResult
     func editFile(_ path: String) -> EditorBuffer? {
         guard !path.isEmpty else { return nil }
-        let discarded = tabs.replaceCurrent(path: path)
-        if let discarded { delegate?.bufferClosed(discarded) }
-        activateCurrentTab()
-        return discarded
+        do {
+            let discarded = try tabs.replaceCurrent(path: path)
+            if let discarded { delegate?.bufferClosed(discarded) }
+            activateCurrentTab()
+            return discarded
+        } catch {
+            lastError = error.message
+            return nil
+        }
     }
 
     /// Closes the active tab. Returns the closed buffer, or nil when refused
@@ -1151,8 +1198,10 @@ class EditorWindow: Window {
     }
 
     /// `:w` with vim's W12 guard: if the file was rewritten externally
-    /// since it was read (the mtime+size fingerprint differs — ADR 0001),
-    /// refuse to clobber it silently — arm the confirm prompt and let the
+    /// since it was read (the mtime+size fingerprint differs — ADR
+    /// 0001), or was never read at all (a tab with no stamp over a
+    /// stat-able disk: an unreadable file, a FIFO), refuse to clobber
+    /// it silently — arm the confirm prompt and let the
     /// next key decide. The prompt is
     /// modal through command-mode ownership (the established "window
     /// owns the input line" mechanism): every key routes here, `:` and
@@ -1170,7 +1219,7 @@ class EditorWindow: Window {
             return true
         }
         if !pendingWriteConfirm,
-           let diskStamp = BufferManager.fileStamp(of: path),
+           let diskStamp = FileStamp.of(path),
            diskStamp != tabs.active.fileStamp {
             pendingWriteConfirm = true
             enterCommandMode()
@@ -1225,7 +1274,13 @@ class EditorWindow: Window {
         guard let path = filePath, let buf = buffer else { return false }
         let text = buf.getAllText()
         do {
-            try text.write(toFile: path, atomically: true, encoding: .utf8)
+            // FileWriter, not String.write: the Foundation replace
+            // swaps the inode (mode reset to umask — probed: 0640
+            // lands 0664 — and symlinks replaced by regular files),
+            // which would silently rewrite /etc permissions and break
+            // links on every save. The writer resolves the path,
+            // restores the original owner/group/mode, and renames.
+            try FileWriter.write(text, to: path)
             modified = false
             tabs.noteSaved()
             lastError = nil

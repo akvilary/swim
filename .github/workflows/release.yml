@@ -4,71 +4,122 @@ on:
   push:
     tags:
       - 'v*'
+  # A manual run on a branch is the macOS check before tagging: the same
+  # build and verification, without the publish.
+  workflow_dispatch:
+
+# The least any job of this workflow needs; the one job that publishes
+# widens its own.
+permissions:
+  contents: read
 
 jobs:
   build-macos:
-    runs-on: macos-15
+    # The image's default Xcode (26.x) carries Swift 6.2+, the floor of
+    # swift-subprocess; 6.4's own Xcode 27 is not on the runners yet.
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      # The token has nothing to do in a build: dependencies, tests and
+      # the pty matrices run on code of their own. The actions are pinned
+      # to commits; the comment names the release each one is.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Build
         run: swift build -c release --arch arm64 --arch x86_64
 
+      # macOS is verified here and nowhere else — no Mac is at hand while
+      # developing — so a release is published only after what Linux runs
+      # by hand passes on a real Mac: the unit suite with real processes,
+      # and both pty matrices on the real binary.
+      - name: Unit tests
+        run: swift test
+
+      - name: End-to-end — go to definition
+        run: python3 scripts/verify/gd_matrix.py --bin .build/apple/Products/Release/Swim --expect green
+
+      - name: End-to-end — what the user sees
+        run: python3 scripts/verify/ui_matrix.py --bin .build/apple/Products/Release/Swim
+
       - name: Package binary
         run: |
+          set -euo pipefail
+          # A branch name may hold a slash (a manual run on release/1.0):
+          # it names the archive, never a directory inside it.
+          ref="${GITHUB_REF_NAME//\//-}"
           mkdir -p dist
           cp .build/apple/Products/Release/Swim dist/swim
           chmod +x dist/swim
-          tar -czf dist/swim-${{ github.ref_name }}-macos-universal.tar.gz -C dist swim
-          shasum -a 256 dist/swim-${{ github.ref_name }}-macos-universal.tar.gz > dist/swim-${{ github.ref_name }}-macos-universal.tar.gz.sha256
+          # macOS 13-15 have no Swift 6.2 compatibility library in the
+          # system: the libraries the binary reaches through @rpath travel
+          # with it, and the script verifies each one it ships.
+          LIBS=$(scripts/macos-rpath-libs.sh dist/swim dist | tr '\n' ' ')
+          tar -czf "dist/swim-${ref}-macos-universal.tar.gz" -C dist swim $LIBS
+          shasum -a 256 "dist/swim-${ref}-macos-universal.tar.gz" > "dist/swim-${ref}-macos-universal.tar.gz.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swim-macos
           path: |
-            dist/swim-${{ github.ref_name }}-macos-universal.tar.gz
-            dist/swim-${{ github.ref_name }}-macos-universal.tar.gz.sha256
+            dist/*.tar.gz
+            dist/*.sha256
 
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # The token has nothing to do in a build: dependencies, tests and
+      # the pty matrices run on code of their own. Pinned like every action
+      # here — the comment names the release.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - name: Build in amazonlinux2 container
+      # The release binary's baseline: glibc >= 2.34 (Ubuntu 22.04+,
+      # Debian 12+, RHEL 9+) — swift-subprocess needs Swift 6.2+, which
+      # ships from Amazon Linux 2023 on; 6.1's Amazon Linux 2 is gone.
+      - name: Build in amazonlinux2023 container
         run: |
-          docker run --rm -v "$PWD:/src" -w /src swift:6.1-amazonlinux2 \
+          docker run --rm -v "$PWD:/src" -w /src swift:6.4-amazonlinux2023 \
             swift build -c release --static-swift-stdlib
 
       - name: Package binary
         run: |
+          # A branch name may hold a slash: it names the archive, never a
+          # directory inside it.
+          ref="${GITHUB_REF_NAME//\//-}"
           mkdir -p dist
           cp .build/release/Swim dist/swim
           chmod +x dist/swim
-          tar -czf dist/swim-${{ github.ref_name }}-linux-x86_64.tar.gz -C dist swim
-          sha256sum dist/swim-${{ github.ref_name }}-linux-x86_64.tar.gz > dist/swim-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
+          tar -czf "dist/swim-${ref}-linux-x86_64.tar.gz" -C dist swim
+          sha256sum "dist/swim-${ref}-linux-x86_64.tar.gz" > "dist/swim-${ref}-linux-x86_64.tar.gz.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swim-linux-x86_64
           path: |
-            dist/swim-${{ github.ref_name }}-linux-x86_64.tar.gz
-            dist/swim-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
+            dist/*.tar.gz
+            dist/*.sha256
 
   release:
     needs: [build-macos, build-linux]
+    # Only a tag publishes; a manual run is the check.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read      # the artifacts of this very run
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             dist/*.tar.gz

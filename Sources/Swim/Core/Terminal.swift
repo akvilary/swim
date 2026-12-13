@@ -20,12 +20,13 @@ private func sigwinchHandler(_: Int32) {
     errno = savedErrno
 }
 
-/// SIGHUP/SIGTERM/SIGINT → one byte into the termination pipe; the run
-/// loop's next iteration performs the graceful exit (the same path as
-/// `:qa` — LSP servers stopped, terminal restored). Dying by the
-/// default disposition instead would leave the user's shell in raw
-/// mode (the alt screen still up) and orphan the language servers —
-/// sourcekit-lsp demonstrably survives its parent's hard death.
+/// SIGHUP/SIGTERM/SIGINT → one byte into the termination pipe; its
+/// reader turns it into an event and the application performs the
+/// graceful exit (the same path as `:qa` — LSP servers stopped, terminal
+/// restored). Dying by the default disposition instead would leave the
+/// user's shell in raw mode (the alt screen still up) and orphan the
+/// language servers — sourcekit-lsp demonstrably survives its parent's
+/// hard death.
 private func terminationHandler(_: Int32) {
     let savedErrno = errno
     var byte: UInt8 = 1
@@ -40,8 +41,10 @@ private func terminationHandler(_: Int32) {
 /// Never freed: the process is dying anyway.
 private nonisolated(unsafe) var crashResetBuffer: UnsafeBufferPointer<UInt8>? = nil
 
-/// SIGSEGV/SIGILL/SIGABRT/SIGBUS/SIGFPE — a crash is coming (a Swift
-/// trap — array-out-of-bounds and kin — arrives as SIGILL/SIGABRT).
+/// SIGSEGV/SIGILL/SIGABRT/SIGBUS/SIGFPE/SIGTRAP — a crash is coming (a Swift
+/// trap — array-out-of-bounds and kin — arrives as SIGILL on x86_64 and
+/// as SIGTRAP on arm64: without that one a trapped Apple Silicon or aarch64
+/// process would skip the reset and brick the shell).
 /// Vim's `deathtrap` / neovim's `signal_sigsegv` pattern: write the
 /// terminal-reset bytes first, then restore the default disposition
 /// and re-raise — the crash stays an honest crash (core dump /
@@ -60,6 +63,7 @@ private func crashHandler(_ sig: Int32) {
     raise(sig)
 }
 
+@MainActor
 final class Terminal {
     private var originalTermios: termios?
     private(set) var width: Int = 80
@@ -69,7 +73,14 @@ final class Terminal {
     private var resizePipeReadFd: Int32 = -1
     private var termPipeReadFd: Int32 = -1
 
-    nonisolated(unsafe) static let shared = Terminal()
+    /// Where the self-pipes are read (see `signalEvents`).
+    private let signalQueue = DispatchQueue(label: "swim-terminal-signals")
+    private var resizeSource: DispatchSourceRead?
+    private var terminationSource: DispatchSourceRead?
+
+    /// Main-actor state, reachable from the windows that copy to the
+    /// clipboard — an isolated class is Sendable, no unsafe annotation.
+    static let shared = Terminal()
     private init() {}
 
     /// The minimum terminal size swim serves its layout in: 60 columns
@@ -84,41 +95,42 @@ final class Terminal {
         width < Self.minimumWidth || height < Self.minimumHeight
     }
 
-    /// The shared self-pipe read side: a byte is pending. The discipline
-    /// both signal pipes share (resize, termination).
-    private func pipeHasData(_ fd: Int32) -> Bool {
-        guard fd >= 0 else { return false }
-        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        let ready = poll(&pfd, 1, 0)
-        return ready > 0 && (pfd.revents & Int16(POLLIN)) != 0
+    /// The terminal was resized: one element per burst of SIGWINCH. The
+    /// stream is live from `setup()` to `restore()`; before `setup()` it
+    /// is silent (nothing is listened for yet).
+    private(set) var resizes: AsyncStream<Void> = AsyncStream { _ in }
+
+    /// A termination signal (SIGHUP/SIGTERM/SIGINT) arrived: the editor
+    /// leaves through the same tail as `:qa` — servers stopped, terminal
+    /// restored. Dying by the default disposition instead would leave the
+    /// user's shell in raw mode and orphan the language servers.
+    private(set) var terminations: AsyncStream<Void> = AsyncStream { _ in }
+
+    /// A self-pipe as a stream. The signal handler did the only work a
+    /// handler may do — one byte into the pipe; this side turns the byte
+    /// into an event on the main actor, with nothing of the editor's own
+    /// to wait for it: a Dispatch read source on the pipe's non-blocking
+    /// read end (a signal SOURCE does not fire on Linux — probed; a read
+    /// source over the self-pipe does). A storm coalesces: whatever is
+    /// buffered is drained in one event, and of the events still waiting
+    /// for the actor only the newest is kept: one reaction, at the latest.
+    private func signalEvents(from fd: Int32) -> (AsyncStream<Void>, DispatchSourceRead) {
+        let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: signalQueue)
+        source.setEventHandler {
+            var buffer = [UInt8](repeating: 0, count: 256)
+            while read(fd, &buffer, buffer.count) > 0 {}    // non-blocking: the empty pipe ends the drain
+            continuation.yield(())
+        }
+        source.setCancelHandler { continuation.finish() }
+        source.resume()
+        return (stream, source)
     }
 
-    /// Drain a self-pipe dry (non-blocking read loop; safe on the empty
-    /// pipe — a full pipe coalesces a signal storm into one reaction).
-    private func drainPipe(_ fd: Int32) {
-        guard fd >= 0 else { return }
-        var buf: UInt8 = 0
-        while read(fd, &buf, 1) == 1 {}
-    }
-
-    var hasResizeEvent: Bool {
-        pipeHasData(resizePipeReadFd)
-    }
-
-    func consumeResizeEvent() {
-        drainPipe(resizePipeReadFd)
+    /// Reads the terminal's size again — the reaction to a resize event,
+    /// and what `setup()` does once at the start.
+    func refreshSize() {
         updateSize()
-    }
-
-    /// A termination signal (SIGHUP/SIGTERM/SIGINT) is pending — the
-    /// run loop reacts by leaving its `while running` loop through the
-    /// graceful tail (same as `:qa`).
-    var hasTerminationEvent: Bool {
-        pipeHasData(termPipeReadFd)
-    }
-
-    func consumeTerminationEvent() {
-        drainPipe(termPipeReadFd)
     }
 
     /// The discipline both signal pipes share: non-blocking (a blocking
@@ -144,21 +156,35 @@ final class Terminal {
         raw.c_oflag &= ~tcflag_t(OPOST)
         raw.c_lflag &= ~tcflag_t(ECHO | ECHONL | ICANON | ISIG | IEXTEN)
         raw.c_cflag |= tcflag_t(CS8)
-        raw.c_cc.15 = 0
-        raw.c_cc.16 = 0
+        // One byte per read and no read timeout (VMIN = 1, VTIME = 0),
+        // through their own constants: raw mode keeps whatever the parent
+        // left in these two, and a VTIME left set makes a silent terminal
+        // answer "nothing" where only the terminal's end may.
+        withUnsafeMutablePointer(to: &raw.c_cc) { cells in
+            let cc = UnsafeMutableRawPointer(cells).assumingMemoryBound(to: cc_t.self)
+            cc[Int(VMIN)] = 1
+            cc[Int(VTIME)] = 0
+        }
         tcsetattr(STDIN_FILENO, TCSANOW, &raw)
 
         var fds: [Int32] = [-1, -1]
-        _ = pipe(&fds)
-        resizePipeReadFd = fds[0]
-        resizePipeWriteFd = fds[1]
-        configureSelfPipe(fds)
+        // A pipe that cannot be made (the descriptor table is full) leaves
+        // its signal unseen: degraded, never a read source on a bad
+        // descriptor, which would fire for good.
+        if pipe(&fds) == 0 {
+            resizePipeReadFd = fds[0]
+            resizePipeWriteFd = fds[1]
+            configureSelfPipe(fds)
+            (resizes, resizeSource) = signalEvents(from: resizePipeReadFd)
+        }
 
         var termFds: [Int32] = [-1, -1]
-        _ = pipe(&termFds)
-        termPipeReadFd = termFds[0]
-        termPipeWriteFd = termFds[1]
-        configureSelfPipe(termFds)
+        if pipe(&termFds) == 0 {
+            termPipeReadFd = termFds[0]
+            termPipeWriteFd = termFds[1]
+            configureSelfPipe(termFds)
+            (terminations, terminationSource) = signalEvents(from: termPipeReadFd)
+        }
 
         updateSize()
         writeRaw("\u{1b}[?1049h")
@@ -218,8 +244,8 @@ final class Terminal {
         sigaction(SIGWINCH, &sa, nil)
 
         // The termination trio rides the same shape (no SA_RESTART —
-        // the EINTR wakes the poll/wait so the loop sees the pipe in
-        // its next iteration).
+        // the EINTR wakes whatever the interrupted thread was waiting
+        // on; the byte itself is read by signalEvents).
         var termSa = sigaction()
         #if canImport(Glibc)
         termSa.__sigaction_handler = .init(sa_handler: terminationHandler)
@@ -232,7 +258,7 @@ final class Terminal {
             sigaction(sig, &termSa, nil)
         }
 
-        // The crash quintet cannot ride the run loop — the heap and
+        // The crash sextet cannot wait for any event loop — the heap and
         // locks may be the very thing that broke — so the handler does
         // the only async-signal-safe work there is: write(2) the
         // precomputed reset bytes, then re-raise honestly. The buffer
@@ -252,7 +278,7 @@ final class Terminal {
         #endif
         sigemptyset(&crashSa.sa_mask)
         crashSa.sa_flags = 0
-        for sig in [SIGSEGV, SIGILL, SIGABRT, SIGBUS, SIGFPE] {
+        for sig in [SIGSEGV, SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGTRAP] {
             sigaction(sig, &crashSa, nil)
         }
     }
@@ -265,7 +291,7 @@ final class Terminal {
         // termination signal cannot hard-kill the process mid-restore
         // (the default dispositions return; by then the graceful tail
         // is finishing anyway). SIGWINCH's default is to ignore; the
-        // termination trio's and the crash quintet's is to die — the
+        // termination trio's and the crash sextet's is to die — the
         // state the process was born with.
         signal(SIGTERM, SIG_DFL)
         signal(SIGHUP, SIG_DFL)
@@ -276,6 +302,7 @@ final class Terminal {
         signal(SIGABRT, SIG_DFL)
         signal(SIGBUS, SIG_DFL)
         signal(SIGFPE, SIG_DFL)
+        signal(SIGTRAP, SIG_DFL)
         if let orig = originalTermios {
             var copy = orig
             tcsetattr(STDIN_FILENO, TCSANOW, &copy)
@@ -295,6 +322,14 @@ final class Terminal {
         // them as unrecognized CSI.
         writeRaw(CSIKey.keyProtocolReset)
         writeRaw("\u{1b}[0m\u{1b}[?1004l\u{1b}[?2004l\u{1b}[?1049l\u{1b}[?25h")
+        // The pipe readers stop before their descriptors close — and are
+        // through with whatever they were reading: a closed number can be
+        // somebody else's by the time a late handler looks at it.
+        resizeSource?.cancel()
+        terminationSource?.cancel()
+        signalQueue.sync {}
+        resizeSource = nil
+        terminationSource = nil
         if resizePipeReadFd >= 0 { close(resizePipeReadFd); resizePipeReadFd = -1 }
         if resizePipeWriteFd >= 0 { close(resizePipeWriteFd); resizePipeWriteFd = -1 }
         if termPipeReadFd >= 0 { close(termPipeReadFd); termPipeReadFd = -1 }
@@ -308,45 +343,16 @@ final class Terminal {
         height = Int(ws.ws_row)
     }
 
-    func readByte() -> UInt8? {
-        var byte: UInt8 = 0
-        while true {
-            let n = read(STDIN_FILENO, &byte, 1)
-            if n == 1 { return byte }
-            // Signals with handlers (SIGWINCH, the termination trio —
-            // none use SA_RESTART) interrupt read() with EINTR — a
-            // resize or a termination signal arriving during a
-            // keystroke or a long bracketed-paste read must not
-            // truncate the input; the termination pipe is checked by
-            // the run loop between reads. Retry.
-            if n == -1 && errno == EINTR { continue }
-            return nil
-        }
-    }
-
-    func bytesAvailable() -> Bool {
-        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-        let ready = poll(&pfd, 1, 5)
-        return ready > 0 && (pfd.revents & Int16(POLLIN)) != 0
-    }
-
     private func writeRaw(_ str: String) {
         writeBuffer([UInt8](str.utf8))
     }
 
     func writeBuffer(_ data: [UInt8]) {
+        // A signal landing on the write is retried, and a terminal that
+        // is gone ends the loop: `Syscall.writeAll`'s two rules, the same
+        // for every descriptor of the editor's.
         data.withUnsafeBufferPointer { ptr in
-            var written = 0
-            while written < data.count {
-                let n = write(STDOUT_FILENO, ptr.baseAddress! + written, data.count - written)
-                if n > 0 { written += n }
-                // Every signal with a handler here (SIGWINCH and the
-                // termination trio) interrupts write() with EINTR —
-                // retry instead of dropping the tail of the frame
-                // (readByte does the same for the read side).
-                else if n == -1 && errno == EINTR { continue }
-                else { break }
-            }
+            _ = Syscall.writeAll(UnsafeRawBufferPointer(ptr), to: STDOUT_FILENO)
         }
     }
 

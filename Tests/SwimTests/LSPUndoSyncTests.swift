@@ -15,6 +15,7 @@ import SwimCore
 /// ALREADY-inverted steps' fields swapped once more, so every `u`
 /// told the server to re-INSERT the text it had just deleted (and
 /// vice versa) — one keypress desynced the server's copy forever.
+@MainActor
 struct LSPUndoSyncTests {
 
     // MARK: - Server-side document model (LSP spec semantics)
@@ -74,22 +75,20 @@ struct LSPUndoSyncTests {
 
     // MARK: - Harness
 
-    private func makeEditor(_ content: String) throws -> (EditorWindow, dir: String) {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("swim-lsp-sync-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(atPath: dir.path, withIntermediateDirectories: true)
+    private func makeEditor(_ content: String, in directory: String) throws -> EditorWindow {
+        let dir = URL(fileURLWithPath: directory)
         let file = dir.appendingPathComponent("t.swift")
         try content.write(toFile: file.path, atomically: true, encoding: .utf8)
         let w = makeTestEditor(lineCount: 0)
         w.editFile(file.path)
-        return (w, dir.path)
+        return w
     }
 
     /// The app's flush shape as one oracle: didOpen with the full text
     /// at load, then the accumulated changes per key as one didChange
     /// (sequential application). After EVERY key the server's document
     /// must equal the buffer's lines.
-    private final class Sync {
+    @MainActor private final class Sync {
         let w: EditorWindow
         var server: ServerDoc
         init(_ w: EditorWindow) {
@@ -113,17 +112,18 @@ struct LSPUndoSyncTests {
     /// (start == end, the char as text). The bug tracked the inverse
     /// — a delete range over "a" with empty text.
     @Test func undoTracksInsertionOfRestoredText() throws {
-        let (w, dir) = try makeEditor("alpha\nbeta\n")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        press("x", on: w)
-        _ = w.takeLSPPendingChanges()                 // flush the edit itself
-        press("u", on: w)
-        let changes = w.takeLSPPendingChanges()
-        #expect(changes.count == 1)
-        if let c = changes.first {
-            #expect(c.text == "a")
-            #expect(c.startLine == 0 && c.endLine == 0)
-            #expect(c.startChar == 0 && c.endChar == 0)
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("alpha\nbeta\n", in: dir)
+            press("x", on: w)
+            _ = w.takeLSPPendingChanges()                 // flush the edit itself
+            press("u", on: w)
+            let changes = w.takeLSPPendingChanges()
+            #expect(changes.count == 1)
+            if let c = changes.first {
+                #expect(c.text == "a")
+                #expect(c.startLine == 0 && c.endLine == 0)
+                #expect(c.startChar == 0 && c.endChar == 0)
+            }
         }
     }
 
@@ -131,19 +131,20 @@ struct LSPUndoSyncTests {
     /// non-empty range with empty text, exactly the range "a"
     /// occupies.
     @Test func redoTracksDeletion() throws {
-        let (w, dir) = try makeEditor("alpha\nbeta\n")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        press("x", on: w)
-        _ = w.takeLSPPendingChanges()
-        press("u", on: w)
-        _ = w.takeLSPPendingChanges()
-        _ = w.handleKey(.ctrl("r"))
-        let changes = w.takeLSPPendingChanges()
-        #expect(changes.count == 1)
-        if let c = changes.first {
-            #expect(c.text == "")
-            #expect(c.startLine == 0 && c.endLine == 0)
-            #expect(c.startChar == 0 && c.endChar == 1)
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("alpha\nbeta\n", in: dir)
+            press("x", on: w)
+            _ = w.takeLSPPendingChanges()
+            press("u", on: w)
+            _ = w.takeLSPPendingChanges()
+            _ = w.handleKey(.ctrl("r"))
+            let changes = w.takeLSPPendingChanges()
+            #expect(changes.count == 1)
+            if let c = changes.first {
+                #expect(c.text == "")
+                #expect(c.startLine == 0 && c.endLine == 0)
+                #expect(c.startChar == 0 && c.endChar == 1)
+            }
         }
     }
 
@@ -153,17 +154,18 @@ struct LSPUndoSyncTests {
     /// every op class (char delete, linewise delete, O + typing)
     /// undone and redone with the oracle watching each key.
     @Test func modelTypingUndoRedoChain() throws {
-        let (w, dir) = try makeEditor("alpha\nbeta\n")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let s = Sync(w)
-        s.key(.char("x"))
-        s.chars("dd")
-        s.chars("O"); s.chars("new"); s.key(.escape)
-        s.chars("u")
-        s.chars("u")
-        s.key(.ctrl("r"))
-        s.key(.ctrl("r"))
-        s.chars("u")
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("alpha\nbeta\n", in: dir)
+            let s = Sync(w)
+            s.key(.char("x"))
+            s.chars("dd")
+            s.chars("O"); s.chars("new"); s.key(.escape)
+            s.chars("u")
+            s.chars("u")
+            s.key(.ctrl("r"))
+            s.key(.ctrl("r"))
+            s.chars("u")
+        }
     }
 
     /// CRLF files: line-break-producing keys (o, Enter), the
@@ -171,17 +173,18 @@ struct LSPUndoSyncTests {
     /// of the Enter split (a multi-line inverted step whose replaced
     /// text carries the "\r\n" break).
     @Test func modelCrlfEditsAndUndo() throws {
-        let (w, dir) = try makeEditor("ab\r\ncd\r\nef")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let s = Sync(w)
-        s.key(.char("j"))
-        s.chars("o"); s.chars("hello"); s.key(.escape)
-        s.chars("x")
-        s.chars("i"); s.key(.enter); s.key(.escape)
-        s.chars("yy"); s.key(.char("p"))
-        s.chars("u")                                   // undo the paste
-        s.chars("u")                                   // undo the Enter split
-        s.chars("u")                                   // undo the x
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("ab\r\ncd\r\nef", in: dir)
+            let s = Sync(w)
+            s.key(.char("j"))
+            s.chars("o"); s.chars("hello"); s.key(.escape)
+            s.chars("x")
+            s.chars("i"); s.key(.enter); s.key(.escape)
+            s.chars("yy"); s.key(.char("p"))
+            s.chars("u")                                   // undo the paste
+            s.chars("u")                                   // undo the Enter split
+            s.chars("u")                                   // undo the x
+        }
     }
 
     /// `:s` with several hits is ONE multi-step operation; its undo
@@ -189,35 +192,38 @@ struct LSPUndoSyncTests {
     /// offsets shift between steps, the cursor has moved away from
     /// every edit before `u` (offset-anchored tracking).
     @Test func modelSubstituteUndoRedo() throws {
-        let (w, dir) = try makeEditor("foo a\nfoo b\nfoo c\n")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let s = Sync(w)
-        s.key(.char(":")); s.chars("s/foo/BAR/"); s.key(.enter)
-        s.key(.char("j"))
-        s.chars("u")
-        s.key(.ctrl("r"))
-        s.chars("u")
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("foo a\nfoo b\nfoo c\n", in: dir)
+            let s = Sync(w)
+            s.key(.char(":")); s.chars("s/foo/BAR/"); s.key(.enter)
+            s.key(.char("j"))
+            s.chars("u")
+            s.key(.ctrl("r"))
+            s.chars("u")
+        }
     }
 
     /// `r<CR>` is a TWO-step operation (delete the replaced graphemes,
     /// then insert the split blob) — undo inverts both steps.
     @Test func modelReplaceEnterUndo() throws {
-        let (w, dir) = try makeEditor("abcdef\n")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let s = Sync(w)
-        s.chars("2r"); s.key(.enter); s.key(.escape)
-        s.chars("u")
-        s.key(.ctrl("r"))
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("abcdef\n", in: dir)
+            let s = Sync(w)
+            s.chars("2r"); s.key(.enter); s.key(.escape)
+            s.chars("u")
+            s.key(.ctrl("r"))
+        }
     }
 
     /// A visual-block delete is per-row steps applied top-down; its
     /// undo replays them BOTTOM-UP — reversed-order offsets.
     @Test func modelBlockDeleteUndo() throws {
-        let (w, dir) = try makeEditor("aaa\nbbb\nccc\n")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let s = Sync(w)
-        s.key(.ctrl("v")); s.key(.char("j")); s.key(.char("l")); s.key(.char("x"))
-        s.chars("u")
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("aaa\nbbb\nccc\n", in: dir)
+            let s = Sync(w)
+            s.key(.ctrl("v")); s.key(.char("j")); s.key(.char("l")); s.key(.char("x"))
+            s.chars("u")
+        }
     }
 
     /// UTF-16 correctness: a surrogate pair (😀, two units) before the
@@ -225,13 +231,14 @@ struct LSPUndoSyncTests {
     /// oracle's UTF-16 addressing catches any grapheme/byte/UTF-16
     /// confusion, on the edit and on its undo alike.
     @Test func modelUnicodePositions() throws {
-        let (w, dir) = try makeEditor("// привет\nlet s = \"😀\"\n")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let s = Sync(w)
-        s.key(.char("j"))
-        s.chars("A"); s.chars("й"); s.key(.escape)
-        s.chars("x")                                    // delete the й (past the 😀)
-        s.chars("u")
-        s.chars("u")
+        try withTempDirectory("lsp-sync") { dir in
+            let w = try makeEditor("// привет\nlet s = \"😀\"\n", in: dir)
+            let s = Sync(w)
+            s.key(.char("j"))
+            s.chars("A"); s.chars("й"); s.key(.escape)
+            s.chars("x")                                    // delete the й (past the 😀)
+            s.chars("u")
+            s.chars("u")
+        }
     }
 }

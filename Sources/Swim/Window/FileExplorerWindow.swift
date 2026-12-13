@@ -1,6 +1,7 @@
 import Foundation
 import SwimCore
 
+@MainActor
 class FileExplorerWindow: Window {
     override var availableModes: [WindowMode] { [.menu, .command] }
 
@@ -18,7 +19,7 @@ class FileExplorerWindow: Window {
     /// only after two `H` presses).
     private let list: TreeListController = {
         let list = TreeListController()
-        list.filter = FileExplorerWindow.listingFilter
+        list.filter = listingFilter
         return list
     }()
     /// The entry `r` captured for the pending `rename old -> new` command —
@@ -31,6 +32,8 @@ class FileExplorerWindow: Window {
     /// workflow, the name dedups per paste).
     private var yankedPath: String?
     var currentDirectory: String = ""
+    /// The door to git: a listing's ignore verdicts (`check-ignore`).
+    var git: GitManager?
 
     override func update() {
         clear()
@@ -54,20 +57,27 @@ class FileExplorerWindow: Window {
         )
     }
 
-    func loadDirectory(_ path: String) {
+    /// Sets the root directory and loads its entries. The listing waits on
+    /// git for its ignore verdicts: the boot awaits it before the first
+    /// frame, so the tree is there when that frame goes out.
+    func loadDirectory(_ path: String) async {
         currentDirectory = path
         let root = FileTreeNode(
             name: (path as NSString).lastPathComponent,
             path: path,
             isDirectory: true)
-        // The root is born loaded — its children ARE the listing; the
-        // flag is what reveal/rescan walks read on every directory.
-        root.listing = ListingFlags(isLoaded: true)
-        root.children = loadEntries(at: path)
+        await load(into: root)
         list.root = root
         list.resetHorizontalOffset()
         dirty = true
     }
+
+    /// Orders overlapping reveals: each request takes a number, and one
+    /// that waited on a load changes the tree only if no newer request
+    /// came meanwhile — the rule `BackgroundTask.generation` gives the
+    /// git panel and the search results, kept here because a reveal is
+    /// not a background task.
+    private var revealGeneration = 0
 
     /// Reveals a file opened from outside the explorer (search result,
     /// jump): expands its ancestor directories and selects the node, so the
@@ -77,10 +87,25 @@ class FileExplorerWindow: Window {
     /// is filtered out of the listing (renamed/created into a dot-name or a
     /// fresh gitignore match), the flat list may have shrunk — the stale
     /// selection clamps onto a real row.
-    func reveal(path: String) {
+    ///
+    /// Two phases, because a never-loaded ancestor costs a git call. The
+    /// first waits and only fills the cache — children loaded into a
+    /// collapsed stub change no row. The second changes the view (expand,
+    /// select) in one synchronous run, and only while this is still the
+    /// newest request: the active file can change again during the wait,
+    /// and an older reveal must not follow it. Left to expand on its own,
+    /// it would shift the rows under the selection — which is an index.
+    func reveal(path: String) async {
         guard !currentDirectory.isEmpty, TreePath.isDescendant(path, of: currentDirectory) else { return }
         guard let root = list.root else { return }
-        var changed = revealAncestors(root.children, target: path)
+        revealGeneration &+= 1
+        let generation = revealGeneration
+        let ancestors = await loadedAncestors(of: path, below: root)
+        guard generation == revealGeneration else { return }
+        var changed = false
+        for directory in ancestors {
+            if list.expand(directory) { changed = true }
+        }
         if list.selectFirst(where: { rowNodePath($0) == path }, visibleCount: treeVisibleCount) {
             changed = true
         } else if list.selectedIndex >= list.rows.count {
@@ -98,39 +123,87 @@ class FileExplorerWindow: Window {
         }
         if changed {
             dirty = true
+            delegate?.requestRender()
         }
     }
 
-    /// Expands every directory along the ancestor chain of `target`,
-    /// lazily loading each one's children on the way down.
-    @discardableResult
-    private func revealAncestors(_ entries: [FileTreeNode], target: String) -> Bool {
-        var changed = false
-        for node in entries {
-            guard node.isDirectory, TreePath.isDescendant(target, of: node.path) else { continue }
-            if ensureLoaded(node) { changed = true }
-            if list.expand(node) { changed = true }
-            if revealAncestors(node.children, target: target) { changed = true }
+    /// The directories between the root and `target`, each loaded on the
+    /// way down (a never-loaded one costs a git call). Nothing here
+    /// changes the view: a load only fills a collapsed stub's children.
+    private func loadedAncestors(of target: String, below root: FileTreeNode) async -> [FileTreeNode] {
+        var chain: [FileTreeNode] = []
+        var node = root
+        for component in components(of: target) ?? [] {
+            guard let directory = node.subdirectory(named: component) else { break }
+            await ensureLoaded(directory)
+            chain.append(directory)
+            node = directory
         }
-        return changed
+        return chain
     }
 
-    /// Lazy load: a directory stub's children are read from disk on
-    /// its first expand (and by reveal walks). The listing flags were
-    /// taken when the stub was created and ride on it, cached until
-    /// the directory is rescanned. Mutates the node in place (nodes
-    /// are classes — no copy-and-write-back dance).
+    /// Lazy load: a directory stub's children are read from disk on its
+    /// first expand (and by reveal walks). The listing flags were taken
+    /// when the stub was created and ride on it, cached until the
+    /// directory is rescanned. The load waits on git; should a reveal and
+    /// an expand ask for the same directory at once, both get the same
+    /// answer and the last one to land shows. Mutates the node in place
+    /// (nodes are classes — no copy-and-write-back dance).
     @discardableResult
-    private func ensureLoaded(_ node: FileTreeNode) -> Bool {
+    private func ensureLoaded(_ node: FileTreeNode) async -> Bool {
         guard node.isDirectory, node.listing?.isLoaded != true else { return false }
-        node.children = loadEntries(at: node.path, parentIgnored: node.listing?.isIgnored ?? false)
-        if node.listing == nil { node.listing = ListingFlags() }
-        node.listing?.isLoaded = true
+        await load(into: node)
         list.invalidate()
         return true
     }
 
-    private func loadEntries(at path: String, parentIgnored: Bool = false) -> [FileTreeNode] {
+    /// One listing of a directory: the disk stamp of the directory,
+    /// taken BEFORE the listing (a change landing in between leaves a
+    /// stamp older than the disk — the next sweep lists once more, the
+    /// safe side), and its entries with their flags. The directory's
+    /// own ignore flag is its children's inherited one: everything
+    /// under an ignored directory is ignored.
+    private func listing(of node: FileTreeNode) async -> (stamp: FileStamp?, entries: [FileTreeNode]) {
+        let stamp = FileStamp.of(node.path)
+        let entries = await self.entries(of: node.path, parentIgnored: node.listing?.isIgnored ?? false)
+        return (stamp, entries)
+    }
+
+    /// Reads a directory's children into the node — the one place a
+    /// directory becomes loaded: the root at boot, a lazy expand, a
+    /// rescan. Children that stand expanded are loaded on the way
+    /// (`loadExpandedStubs`), so the node lands with its whole
+    /// expanded branch under it.
+    private func load(into node: FileTreeNode) async {
+        let (stamp, children) = await listing(of: node)
+        await loadExpandedStubs(in: children)
+        if node.listing == nil { node.listing = ListingFlags() }
+        node.listing?.isLoaded = true
+        node.listing?.stamp = stamp
+        node.children = children
+    }
+
+    /// Loads the directory stubs among `children` that stand expanded.
+    /// The expansion keys are path-keyed, so they survive a relisting —
+    /// and an expanded directory is never left a stub showing nothing.
+    /// Top-down by recursion: a stub's own expanded children are
+    /// loaded before it lands.
+    private func loadExpandedStubs(in children: [FileTreeNode]) async {
+        for child in children where child.isDirectory && list.isExpanded(child) && child.listing?.isLoaded != true {
+            await load(into: child)
+        }
+    }
+
+    /// True while `node` is still the selected row: a load that waited must
+    /// not move the cursor off the row a reveal put it on meanwhile.
+    private func isStillSelected(_ node: FileTreeNode) -> Bool {
+        if case .node(let selected, _)? = list.selectedRow { return selected === node }
+        return false
+    }
+
+    /// One directory's entries with their listing flags — the only place a
+    /// listing is made (the root's, a lazy load's, a rescan level's).
+    private func entries(of path: String, parentIgnored: Bool) async -> [FileTreeNode] {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(atPath: path) else { return [] }
         let sorted = contents.sorted()
@@ -140,7 +213,7 @@ class FileExplorerWindow: Window {
         // directory that is not ignored itself pays the batched git call.
         let ignored: Set<String> = parentIgnored
             ? []
-            : Self.ignoredNames(in: path, names: sorted.filter { !$0.hasPrefix(".") })
+            : await ignoredNames(in: path, names: sorted.filter { !$0.hasPrefix(".") })
         var dirs = [FileTreeNode]()
         var files = [FileTreeNode]()
         for name in sorted {
@@ -170,10 +243,10 @@ class FileExplorerWindow: Window {
     /// directory, so bare names resolve against the right pattern context.
     /// Exit codes: 0 — some names ignored (stdout lists them), 1 — none;
     /// anything else (no git, not a repository) filters nothing.
-    private static func ignoredNames(in directory: String, names: [String]) -> Set<String> {
-        guard !names.isEmpty else { return [] }
+    private func ignoredNames(in directory: String, names: [String]) async -> Set<String> {
+        guard let git, !names.isEmpty else { return [] }
         let input = names.joined(separator: "\0") + "\0"
-        let result = Shell.git(["check-ignore", "--stdin", "-z"], workDir: directory, stdin: input)
+        let result = await git.run(["check-ignore", "--stdin", "-z"], workDir: directory, stdin: input)
         guard result.exitCode == 0 else { return [] }
         return Set(result.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init))
     }
@@ -199,7 +272,7 @@ class FileExplorerWindow: Window {
         case .char("d"): beginDelete()
         case .char("r"): beginRename()
         case .char("y"): beginYank()
-        case .char("p"): pasteYanked()
+        case .char("p"): act { await self.pasteYanked() }
         case .char("H"): toggleShowAll()
         default: return false
         }
@@ -244,12 +317,17 @@ class FileExplorerWindow: Window {
         guard let row = list.selectedRow else { return }
         switch row {
         case .node(let node, _) where node.isDirectory:
-            let branchIndex = list.selectedIndex
-            ensureLoaded(node)
-            list.toggle(node)
-            list.descendToFirstChild(visibleCount: treeVisibleCount)
-            _ = snapToggle(at: branchIndex)
-            dirty = true
+            // A directory not loaded yet waits on git: the key returns at
+            // once and the toggle lands with the listing.
+            act {
+                await self.ensureLoaded(node)
+                guard self.isStillSelected(node) else { return }
+                let branchIndex = self.list.selectedIndex
+                self.list.toggle(node)
+                self.list.descendToFirstChild(visibleCount: self.treeVisibleCount)
+                _ = self.snapToggle(at: branchIndex)
+                self.dirty = true
+            }
         case .node(let node, _):
             delegate?.openFile(node.path)
         case .match:
@@ -263,12 +341,16 @@ class FileExplorerWindow: Window {
         guard let row = list.selectedRow else { return }
         switch row {
         case .node(let node, _) where node.isDirectory:
-            let branchIndex = list.selectedIndex
-            ensureLoaded(node)
-            list.expand(node)
-            list.descendToFirstChild(visibleCount: treeVisibleCount)
-            _ = snapChildren(of: branchIndex)
-            dirty = true
+            // Same as the toggle above: an unloaded directory waits.
+            act {
+                await self.ensureLoaded(node)
+                guard self.isStillSelected(node) else { return }
+                let branchIndex = self.list.selectedIndex
+                self.list.expand(node)
+                self.list.descendToFirstChild(visibleCount: self.treeVisibleCount)
+                _ = self.snapChildren(of: branchIndex)
+                self.dirty = true
+            }
         case .node(let node, _):
             delegate?.openFile(node.path)
         case .match:
@@ -303,9 +385,9 @@ class FileExplorerWindow: Window {
         let selectedPath = list.selectedRow.flatMap(rowNodePath)
         // The filter value is REPLACED, not read through captured
         // window state (the controller's no-cycle contract): the
-        // filter is a self-contained static function over its node.
+        // filter is a self-contained function over its node.
         if list.filter == nil {
-            list.filter = Self.listingFilter   // was showing everything → hide flagged entries
+            list.filter = listingFilter       // was showing everything → hide flagged entries
         } else {
             list.filter = nil                  // was hiding → show everything
         }
@@ -316,25 +398,18 @@ class FileExplorerWindow: Window {
         dirty = true
     }
 
-    /// The `H`-off filter: a flagged listing hides its node — and the
-    /// flatten skips the whole subtree (FileTree's filter contract).
-    private static func listingFilter(_ node: FileTreeNode) -> Bool {
-        guard let listing = node.listing else { return true }
-        return !(listing.isHidden || listing.isIgnored)
-    }
-
-    /// Restores the selection across a flat-list rebuild: the same path
-    /// stays selected when it survives the rebuild, else the index clamps
-    /// onto the last row.
+    /// Keeps the selection across a rebuild of the rows: the same path
+    /// stays selected when it survives the rebuild — rows that appeared
+    /// or vanished above it would otherwise move it, the selection
+    /// being an index. One that did not survive (hidden by the filter,
+    /// deleted on disk) leaves the cursor where it was, on the row that
+    /// took its place: the controller's clamp and nothing more — the
+    /// explorer's own delete does the same.
     private func restoreSelection(toPath path: String?) {
         if let path, list.selectFirst(where: { rowNodePath($0) == path }, visibleCount: treeVisibleCount) {
             return
         }
-        if list.rows.isEmpty {
-            list.select(0, visibleCount: treeVisibleCount)
-        } else {
-            list.select(list.rows.count - 1, visibleCount: treeVisibleCount)
-        }
+        list.select(list.selectedIndex, visibleCount: treeVisibleCount)
     }
 
     private func rowNodePath(_ row: FileTree.Row) -> String? {
@@ -441,8 +516,9 @@ class FileExplorerWindow: Window {
     }
 
     /// FS command dispatch by first word — O(1) key lookup. Computed (not
-    /// stored) so the method references never capture self in a cycle.
-    private var fsCommands: [String: (String) -> Void] {
+    /// stored) so the method references never capture self in a cycle. The
+    /// handlers run as the window's action: their relisting waits on git.
+    private var fsCommands: [String: @MainActor (String) async -> Void] {
         ["create": createEntry, "delete": deleteEntry, "rename": renameEntry, "fe": feEntry]
     }
 
@@ -453,7 +529,7 @@ class FileExplorerWindow: Window {
             delegate?.reportError("\(name): missing arguments")
             return true
         }
-        handler(arg)
+        act { await handler(arg) }
         return true
     }
 
@@ -468,9 +544,9 @@ class FileExplorerWindow: Window {
     /// (`./a/b/file.swift`): a leading `./` strips away, missing
     /// intermediate directories are created; a trailing `/` creates a
     /// directory instead of a file. Errors surface in the status bar via
-    /// the shared `reportError` channel; on success the tree rescans
-    /// (keeping expansion) and reveals the new entry.
-    private func createEntry(_ rawArg: String) {
+    /// the shared `reportError` channel; on success the directory the
+    /// entry appeared in is listed again and the entry revealed.
+    private func createEntry(_ rawArg: String) async {
         guard let parts = relativeParts(rawArg) else {
             delegate?.reportError("create: invalid path")
             return
@@ -499,8 +575,8 @@ class FileExplorerWindow: Window {
             delegate?.reportError("create: \(error.localizedDescription)")
             return
         }
-        reloadPreservingExpansion()
-        reveal(path: absolute)
+        await relistAfterEdit(of: [absolute])
+        await reveal(path: absolute)
         // A new file is untracked git state — refresh the git-driven
         // decorations (tree marks, editor gutter).
         delegate?.gitWorktreeChanged()
@@ -509,7 +585,7 @@ class FileExplorerWindow: Window {
     /// Deletes the entry described by a path relative to the tree root —
     /// recursively when it is a directory. `.` components are rejected
     /// (a sole `.` would resolve to the tree root itself).
-    private func deleteEntry(_ rawArg: String) {
+    private func deleteEntry(_ rawArg: String) async {
         guard let parts = relativeParts(rawArg), !parts.contains(".") else {
             delegate?.reportError("delete: invalid path")
             return
@@ -525,12 +601,11 @@ class FileExplorerWindow: Window {
             delegate?.reportError("delete: \(error.localizedDescription)")
             return
         }
-        reloadPreservingExpansion()
-        // A shrunk list clamps the stale selection onto a real row, and
-        // the view snaps to it — deleting the widest row must not leave
-        // the offset parked past the end.
-        list.select(list.selectedIndex, visibleCount: treeVisibleCount)
-        _ = snapRow(at: list.selectedIndex)
+        // The relisting carries the one selection rule (`restoreSelection`):
+        // the same entry stays selected — also when the command deleted
+        // ANOTHER entry — and the deleted one leaves the cursor on the
+        // row that took its place.
+        await relistAfterEdit(of: [absolute])
         // A deleted file leaves git state — refresh the decorations.
         delegate?.gitWorktreeChanged()
     }
@@ -541,7 +616,7 @@ class FileExplorerWindow: Window {
     /// the captured entry; `./`-path — move from the tree root. `moveItem`
     /// handles files and directories alike. On success the tree rescans
     /// keeping expansion and reveals the new path.
-    private func renameEntry(_ rawArg: String) {
+    private func renameEntry(_ rawArg: String) async {
         defer { pendingRenamePath = nil }
         guard let old = pendingRenamePath else {
             delegate?.reportError("rename: nothing selected — press r")
@@ -581,8 +656,8 @@ class FileExplorerWindow: Window {
             delegate?.reportError("rename: \(error.localizedDescription)")
             return
         }
-        reloadPreservingExpansion()
-        reveal(path: new)
+        await relistAfterEdit(of: [old, new])
+        await reveal(path: new)
         // A rename is delete+add as far as git is concerned.
         delegate?.gitWorktreeChanged()
     }
@@ -606,7 +681,7 @@ class FileExplorerWindow: Window {
     /// never overwrites and a repeated `p` is the duplicate workflow.
     /// Pasting a directory into itself or its own subtree is refused
     /// (`copyItem` would recurse into the tree it is copying).
-    private func pasteYanked() {
+    private func pasteYanked() async {
         guard let src = yankedPath else {
             delegate?.reportError("paste: nothing yanked — press y")
             return
@@ -637,8 +712,8 @@ class FileExplorerWindow: Window {
             delegate?.reportError("paste: \(error.localizedDescription)")
             return
         }
-        reloadPreservingExpansion()
-        reveal(path: finalPath)
+        await relistAfterEdit(of: [finalPath])
+        await reveal(path: finalPath)
         // A pasted entry is new untracked state — refresh the git marks.
         delegate?.gitWorktreeChanged()
     }
@@ -670,49 +745,250 @@ class FileExplorerWindow: Window {
     /// `:fe reset` — full rescan of the tree from disk with expansion and
     /// selection preserved. The listing flags (git-ignore verdicts) are
     /// taken when a directory is loaded and stay cached until something
-    /// rescans it — an externally edited .gitignore or files created
-    /// behind swim's back need this command to re-sync.
-    private func feEntry(_ rawArg: String) {
+    /// rescans it. Files created behind swim's back are synced by the
+    /// external-change sweep on its own (`refreshChangedDirectories`);
+    /// an externally edited `.gitignore` moves no directory stamp and
+    /// needs this command.
+    private func feEntry(_ rawArg: String) async {
         let arg = rawArg.trimmingCharacters(in: .whitespaces)
         guard arg == "reset" else {
             delegate?.reportError("fe: unknown subcommand — try fe reset")
             return
         }
         let selectedPath = selectedNode()?.path
-        reloadPreservingExpansion()
+        await reloadPreservingExpansion()
         restoreSelection(toPath: selectedPath)
         _ = snapRow(at: list.selectedIndex)
     }
 
     /// Rescans the tree from disk while keeping the expansion state of
     /// directories that still exist (`loadDirectory` would collapse
-    /// everything). The expansion keys live in the shared controller —
-    /// they survive the rescan by construction; this walk only reloads
-    /// the children of still-expanded directories, top-down.
-    private func reloadPreservingExpansion() {
+    /// everything): a fresh root, loaded through the one loader — the
+    /// expansion keys live in the shared controller and survive by
+    /// construction. Each level's git call is awaited in turn: the tree
+    /// stays the main actor's own (nodes are not Sendable by design —
+    /// nothing leaves it). `:fe reset`'s own: the manual rescan of
+    /// everything, for what no directory stamp tells (an edited
+    /// `.gitignore`); the tree's other ways of following the disk are
+    /// precise — a relisting of the directory that changed
+    /// (`refreshChangedDirectories`, `relistAfterEdit`).
+    private func reloadPreservingExpansion() async {
         let root = FileTreeNode(
             name: (currentDirectory as NSString).lastPathComponent,
             path: currentDirectory,
             isDirectory: true)
-        root.listing = ListingFlags(isLoaded: true)
-        root.children = reloadChildren(of: root, parentIgnored: false)
+        await load(into: root)
         list.root = root
         dirty = true
     }
 
-    /// One rescan level: the directory's entries, and — for children
-    /// still expanded — their (recursively rescanned) children.
-    private func reloadChildren(of dir: FileTreeNode, parentIgnored: Bool) -> [FileTreeNode] {
-        loadEntries(at: dir.path, parentIgnored: parentIgnored).map { entry in
-            if entry.isDirectory, list.isExpanded(entry) {
-                entry.listing?.isLoaded = true
-                entry.children = reloadChildren(of: entry, parentIgnored: entry.listing?.isIgnored ?? false)
-            }
-            return entry
+    // MARK: - The external-change sweep
+
+    /// Orders overlapping sweeps the way reveals are ordered: a newer
+    /// one does the work for an older one still comparing stamps.
+    private var refreshGeneration = 0
+
+    /// The external-change sweep's half in the tree: every loaded
+    /// directory whose disk stamp moved since it was listed is listed
+    /// again, in place. Only the tree is read on the main actor — the
+    /// stamps are compared off it — and only a directory that moved
+    /// pays a listing (with its git call); an unchanged tree costs no
+    /// process at all and repaints nothing. Nodes survive a relisting,
+    /// so the expansion stands still, and each relisting leaves the
+    /// selection where the user has it (see `relist`).
+    ///
+    /// Returns whether any listing CHANGED — an entry appeared, vanished
+    /// or changed its kind. The application reads the repository once
+    /// for that: a file that came from outside is new git state too
+    /// (its mark in the tree, the panel's list). A stamp that moved
+    /// with the entries as they were — a temp file come and gone —
+    /// costs the listing alone.
+    @discardableResult
+    func refreshChangedDirectories() async -> Bool {
+        guard list.root != nil else { return false }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        let moved = await Self.movedDirectories(of: loadedDirectories())
+        // A newer sweep took over while this one compared stamps: its
+        // answer is the one that counts.
+        guard !moved.isEmpty, generation == refreshGeneration else { return false }
+        // Parents first. The stamp is asked again per directory: one
+        // relisted since the comparison (or listed anew by a reveal)
+        // is already fresh.
+        var changed = false
+        for path in moved {
+            guard let node = loadedNode(at: path), let stamp = node.listing?.stamp,
+                  FileStamp.changed(onDisk: node.path, since: stamp) else { continue }
+            if await relist(node) { changed = true }
         }
+        dirty = true
+        delegate?.requestRender()
+        return changed
+    }
+
+    /// Lists a loaded directory again and reconciles it with the disk:
+    /// a child that still exists (and is still the same kind of entry)
+    /// keeps its node — a loaded one keeps its children and its own
+    /// stamp, and takes the new listing's ignore and dot verdicts — a
+    /// vanished child goes, a new one arrives as a stub, loaded at once
+    /// where it stands expanded (`loadExpandedStubs`).
+    ///
+    /// Returns whether the listing CHANGED — an entry appeared, vanished
+    /// or changed its kind (its ignore and dot verdicts alone are no
+    /// change: nothing read from the repository depends on them).
+    ///
+    /// The listing waits on git, and the user's keys do not wait for
+    /// it: so the children change in ONE synchronous step after the
+    /// last wait, the rows with them. The entry selected at that moment
+    /// — not the one selected when the sweep began — stays selected, and
+    /// one that vanished leaves the cursor on the row that took its
+    /// place (`restoreSelection`, the rule of every rebuild).
+    @discardableResult
+    private func relist(_ node: FileTreeNode) async -> Bool {
+        let (stamp, entries) = await listing(of: node)
+        let old = Dictionary(node.children.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let children = entries.map { entry -> FileTreeNode in
+            guard let kept = old[entry.name], kept.isDirectory == entry.isDirectory else { return entry }
+            kept.listing?.isIgnored = entry.listing?.isIgnored ?? false
+            kept.listing?.isHidden = entry.listing?.isHidden ?? false
+            return kept
+        }
+        let changed = children.count != node.children.count
+            || zip(children, node.children).contains { $0.name != $1.name || $0.isDirectory != $1.isDirectory }
+        await loadExpandedStubs(in: children)
+        let selectedPath = selectedNode()?.path
+        node.children = children
+        node.listing?.stamp = stamp
+        list.invalidate()
+        restoreSelection(toPath: selectedPath)
+        _ = snapRow(at: list.selectedIndex)
+        return changed
+    }
+
+    /// A file the editor just saved. One that is new to its directory's
+    /// listing did not exist on disk before — a `:e` of a file yet to
+    /// be written: that directory is listed again and, the explorer
+    /// being open, the file revealed, so the tree points at the current
+    /// file as it does after any other way of opening one. A file the
+    /// listing already has (an ordinary save) and a file under a
+    /// directory not loaded yet (a collapsed stub lists when it expands)
+    /// ask for nothing — no process.
+    func fileSaved(at path: String) async {
+        let parent = (path as NSString).deletingLastPathComponent
+        guard let directory = loadedNode(at: parent), directory.listing?.isLoaded == true,
+              !directory.children.contains(where: { $0.path == path }) else { return }
+        await relist(directory)
+        // A closed explorer is never touched by a reveal (the rule of
+        // every reveal in the application): reopening it shows the
+        // active file. The listing above stands — the tree is fresh
+        // when the explorer comes back.
+        if visible { await reveal(path: path) }
+    }
+
+    /// Every loaded directory with the stamp of its listing, parents
+    /// first — the tree's own, no disk access.
+    private func loadedDirectories() -> [(path: String, stamp: FileStamp)] {
+        var loaded: [(path: String, stamp: FileStamp)] = []
+        func visit(_ node: FileTreeNode) {
+            if node.listing?.isLoaded == true, let stamp = node.listing?.stamp {
+                loaded.append((node.path, stamp))
+            }
+            for child in node.children where child.isDirectory {
+                visit(child)
+            }
+        }
+        if let root = list.root { visit(root) }
+        return loaded
+    }
+
+    /// The directories whose disk stamp is no longer the one they were
+    /// listed with — plain stats, off the main actor.
+    @concurrent
+    private static func movedDirectories(of directories: [(path: String, stamp: FileStamp)]) async -> [String] {
+        directories.filter { FileStamp.changed(onDisk: $0.path, since: $0.stamp) }.map(\.path)
+    }
+
+    /// An edit of the explorer's own (create, delete, rename, paste)
+    /// changed the disk at `paths`: the directories whose listings it
+    /// touched are listed again, each of them once. It is the
+    /// relisting the external-change sweep uses, so nodes, expansion and
+    /// the selection survive — a selected entry the edit removed leaves
+    /// the cursor on the row that took its place. Precise: a directory
+    /// the tree holds loaded is ONE listing, however deep the rest of
+    /// the tree stands expanded; a directory still a stub lists when it
+    /// expands, and a path outside the tree touches nothing.
+    private func relistAfterEdit(of paths: [String]) async {
+        var directories: [FileTreeNode] = []
+        for path in paths {
+            if let directory = loadedDirectoryAround(path), !directories.contains(where: { $0 === directory }) {
+                directories.append(directory)
+            }
+        }
+        for directory in directories {
+            await relist(directory)
+        }
+    }
+
+    /// The loaded directory whose listing an entry at `path` belongs
+    /// to: the deepest directory of the tree on the way down to `path`'s
+    /// parent (a directory the edit created on the way is a new entry of
+    /// the deepest one that existed — the reveal after an edit loads
+    /// it). Nil when that directory is still a stub — nothing of it is
+    /// shown, its listing is taken when it expands — or the path lies
+    /// outside the tree.
+    private func loadedDirectoryAround(_ path: String) -> FileTreeNode? {
+        let parent = (path as NSString).deletingLastPathComponent
+        guard let components = components(of: parent), let node = descend(components) else { return nil }
+        return node.listing?.isLoaded == true ? node : nil
+    }
+
+    /// The directory node at `path` — loaded, or a stub — or nil when
+    /// the tree holds no such directory. Relistings may replace nodes,
+    /// so a path is the only stable handle.
+    private func loadedNode(at path: String) -> FileTreeNode? {
+        guard let components = components(of: path), let node = descend(components),
+              node.path == path, node.isDirectory else { return nil }
+        return node
+    }
+
+    /// The components of `path` below the tree root — none for the root
+    /// itself; nil outside the tree (the check, the cut and the split
+    /// are one convention, `TreePath.remainder`).
+    private func components(of path: String) -> [String]? {
+        path == currentDirectory ? [] : TreePath.remainder(of: path, under: currentDirectory)
+    }
+
+    /// The deepest node the components of a path reach from the root:
+    /// the node the path names when every one of them is a directory on
+    /// the way, else the last directory before the first missing one.
+    private func descend(_ components: [String]) -> FileTreeNode? {
+        guard let root = list.root else { return nil }
+        var node = root
+        for component in components {
+            guard let next = node.subdirectory(named: component) else { break }
+            node = next
+        }
+        return node
     }
 }
 
 extension FileExplorerWindow: TreeListWindow {
     var treeList: TreeListController { list }
+}
+
+private extension FileTreeNode {
+    /// The directory among this directory's children that carries that
+    /// exact name — nil when there is none, or when it is a file.
+    func subdirectory(named name: String) -> FileTreeNode? {
+        children.first { $0.name == name && $0.isDirectory }
+    }
+}
+
+/// The explorer's listing filter (the `H` toggle): a flagged listing —
+/// hidden or git-ignored — hides its node, and the flatten skips the whole
+/// subtree (FileTree's filter contract). A free function: a pure predicate
+/// of the node handed to SwimCore's synchronous flatten, not window state.
+private func listingFilter(_ node: FileTreeNode) -> Bool {
+    guard let listing = node.listing else { return true }
+    return !(listing.isHidden || listing.isIgnored)
 }

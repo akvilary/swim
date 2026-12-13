@@ -14,7 +14,7 @@ public struct SemanticToken: Equatable, Sendable {
     }
 }
 
-public struct LSPTextChange: Sendable {
+public struct LSPTextChange: Sendable, Equatable {
     public let startLine: Int
     public let startChar: Int
     public let endLine: Int
@@ -34,7 +34,7 @@ public struct LSPTextChange: Sendable {
 /// server coordinates (UTF-16); converted to grapheme indices per render
 /// like semantic tokens. `unnecessary` is the LSP tag 1 (Unnecessary) —
 /// pyright marks unused imports with it.
-public struct LSPDiagnostic: Sendable {
+public struct LSPDiagnostic: Sendable, Equatable {
     public let startLine: Int
     public let startChar: Int
     public let endLine: Int
@@ -55,7 +55,7 @@ public struct LSPDiagnostic: Sendable {
     }
 }
 
-public struct LSPDefinition: Sendable {
+public struct LSPDefinition: Sendable, Equatable {
     public let uri: String
     public let line: Int
     public let charUtf16: Int
@@ -67,7 +67,9 @@ public struct LSPDefinition: Sendable {
     }
 }
 
-public enum LSPDefinitionResult: Sendable {
+/// The answer to a `textDocument/definition` request. Which question it
+/// answers travels beside it (`LSPClientDelegate`), never inside it.
+public enum LSPDefinitionResult: Sendable, Equatable {
     case found(LSPDefinition)
     case notFound
 }

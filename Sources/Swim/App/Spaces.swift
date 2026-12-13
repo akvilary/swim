@@ -1,5 +1,6 @@
 import Foundation
 
+@MainActor
 class Space {
     let id: String
     private(set) var windows: [String: Window] = [:]
@@ -20,15 +21,6 @@ class Space {
         windows.values.filter { $0.visible }
     }
 
-    /// Polls every window's background tasks without redrawing — used
-    /// before a key is dispatched so handlers act on the freshest
-    /// consumable state.
-    func pollWindows() {
-        for window in windows.values {
-            window.poll()
-        }
-    }
-
     func markDirty() {
         for window in windows.values {
             window.dirty = true
@@ -42,25 +34,15 @@ class Space {
     }
 
     func update() {
-        // Two passes — every window's poll runs before any window's
-        // update: a landing consumed by one window's poll is then
-        // visible to every window's update in the SAME pass (the
-        // search bar mirrors the search window's state; a one-pass
-        // interleave would let the bar read pre-poll state whenever
-        // dictionary order puts it first). The invariant has one
-        // documented exception: `requestRender()` (the delegate
-        // funnel) runs a NESTED update pass from inside a poll —
-        // landings repaint through it before this pass's renders
-        // ship, and the nested pass inherits this split, so the
-        // exception is harmless.
-        for window in windows.values {
-            window.poll()
-        }
+        // Background results land as events before this pass is asked
+        // for (a landing repaints through requestRender), so one pass
+        // finds every window's state current — the search bar mirrors
+        // the search window's, whichever order the dictionary gives.
         for window in windows.values {
             // A zero-area window is squeezed out of the layout — it has
             // nothing to draw; its render math (content rows) must never
-            // run. Polling continues: background tasks don't depend on
-            // geometry (a squeezed editor still polls LSP).
+            // run. Its background work goes on regardless: events do not
+            // depend on geometry (a squeezed editor keeps its LSP session).
             if window.visible && window.height > 0 && window.width > 0 {
                 window.update()
             }
@@ -81,6 +63,7 @@ class Space {
     }
 }
 
+@MainActor
 class Spaces {
     private(set) var all: [String: Space] = [:]
     private(set) var current: Space!

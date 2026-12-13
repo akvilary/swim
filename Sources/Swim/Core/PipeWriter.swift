@@ -5,42 +5,27 @@ import Foundation
 @preconcurrency import Darwin
 #endif
 
-/// Whole-buffer write(2) for pipes to child processes — the one writer
-/// shape swim uses wherever stdin is fed (LSPClient frames, Shell.run
-/// stdin, InteractiveShell's FIFO). FileHandle.write is not usable here:
-/// corelibs wraps the syscall in `try!`, so ANY error return — EPIPE
-/// first among them, when the child died between the caller's liveness
-/// check and the write — fatal-errors the whole editor (probed:
-/// Foundation/FileHandle.swift:709, 'try!' expression unexpectedly raised
-/// ... Code=32 "Broken pipe", on the main thread and a dispatch queue
-/// alike). The loop retries EINTR and stops quietly on any other error:
-/// liveness truth belongs to the caller's state machine (the alive flag,
-/// the reader's EOF branch, the child's exit), not to the writer — a
-/// partial write before the error is simply what made it out. SIGPIPE is
-/// ignored process-wide in main.swift, so the error arrives as a return
-/// value, not a signal. Children inherit that ignore: pipelines in the
-/// embedded terminal see EPIPE returns instead of signal death — the
-/// same trade every editor built on an SIGPIPE-ignoring runtime makes.
+/// Whole-buffer write(2) to a descriptor of the editor's own — the
+/// credential FIFO of an `InteractiveShell`, where the typed answer goes.
+/// Not for a child's pipes: those are the process library's now, and its
+/// writer never fails the way FileHandle.write does (corelibs wraps the
+/// syscall in `try!`, so any error return — EPIPE first among them —
+/// fatal-errors the whole editor). The loop retries EINTR and stops
+/// quietly on any other error: a line into the FIFO is short and the
+/// session holds a reader of its own, so neither a partial write nor
+/// EPIPE is expected — liveness truth belongs to the session, not to the
+/// writer. SIGPIPE is ignored process-wide in main.swift, so an error
+/// arrives as a return value, not a signal.
 enum PipeWriter {
-    /// Writes as much of `data` as the pipe takes. True when the whole
-    /// buffer was delivered; false when a hard error stopped the loop
-    /// (EPIPE, EIO, ...) — LSPClient turns that into a dead client, the
-    /// one-shot callers (Shell, InteractiveShell) own their own liveness
-    /// and ignore it.
+
+    /// True when the whole buffer was delivered; false when a hard error
+    /// stopped the loop — a partial write before the error is simply what
+    /// made it out. The loop is `Syscall.writeAll`, the one every
+    /// descriptor of the editor's is written through.
     @discardableResult
     static func writeAll(_ data: Data, to fd: Int32) -> Bool {
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            guard let base = raw.baseAddress else { return true }
-            var offset = 0
-            while offset < raw.count {
-                let n = write(fd, UnsafeMutableRawPointer(mutating: base + offset), raw.count - offset)
-                if n > 0 {
-                    offset += n
-                } else if errno != EINTR {
-                    return false
-                }
-            }
-            return true
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            Syscall.writeAll(raw, to: fd) == nil
         }
     }
 }

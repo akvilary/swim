@@ -30,6 +30,7 @@ struct HeaderPlate {
     var bg: Color = Theme.bgHighlight
 }
 
+@MainActor
 class Window {
     weak var delegate: WindowDelegate?
     var x: Int = 0
@@ -302,6 +303,9 @@ class Window {
     }
 
     func resize(x: Int, y: Int, width: Int, height: Int) {
+        // The same rectangle again (a content-only repaint relayouts
+        // before it paints): nothing to rebuild, and no window made dirty.
+        guard x != self.x || y != self.y || width != self.width || height != self.height else { return }
         self.x = x
         self.y = y
         // Zero is legitimate: a squeezed-out window (the layout gave its
@@ -571,6 +575,31 @@ class Window {
 
     func handleKey(_ key: Key) -> Bool { false }
 
+    // MARK: - Actions (a key's own command)
+
+    /// An action a key asked for, while it runs. Nil — the window is free.
+    private var action: Task<Void, Never>?
+
+    /// True while one of this window's actions is in flight. The application
+    /// drops the window's keys meanwhile: the action's result must land
+    /// before another key acts on what it changed.
+    var isActing: Bool { action != nil }
+
+    /// Runs `work` as this window's action. A key handler calls this and
+    /// returns at once: git takes time, and the key must not hold the main
+    /// actor for it. One action at a time — a second request while one runs
+    /// is dropped. When the action is done the window repaints; the keys
+    /// pressed meanwhile were dropped (see `isActing`).
+    func act(_ work: @escaping @MainActor () async -> Void) {
+        guard action == nil else { return }
+        action = Task { @MainActor [self] in
+            await work()
+            action = nil
+            dirty = true
+            delegate?.requestRender()
+        }
+    }
+
     /// The terminal cursor this window wants shown — its typing surface:
     /// the insert-mode caret in an editor, the command-line caret in the
     /// status bar (same bar shape — command mode is an insert surface
@@ -579,8 +608,6 @@ class Window {
     func cursorRenderInfo() -> CursorRenderInfo? { nil }
 
     func update() {}
-
-    func poll() {}
 
     /// Clamps the scroll so the selected row is inside the viewport.
     /// A degenerate viewport (visibleCount ≤ 0 — a window not yet laid
@@ -595,23 +622,4 @@ class Window {
                                scrollY: scrollOffset,
                                contentHeight: visibleCount)
     }
-}
-
-/// A window with a background task worth ticking for — a spinner to
-/// animate (the shared `Spinner` value, SwimCore — one frame table
-/// app-wide), or (the git panel's refresh) no spinner at all, just
-/// the idle-loop keep-alive that lets the tick's anyDirty block
-/// consume landed results without a keypress.
-/// Application's `tickSpinners` drives every conformance through one
-/// loop, so a new window connects by conforming, not by growing the
-/// controller.
-protocol SpinnerWindow: AnyObject {
-    /// True while ticking means something: the window is visible and a
-    /// background task it waits on is in flight.
-    var spinnerActive: Bool { get }
-    /// One ~100ms tick: advance the frame and/or mark the window
-    /// dirty. What a tick does is the window's own business — a
-    /// spinner-bearing window advances its Spinner's frame, a
-    /// keep-alive window just repaints.
-    func tickSpinner()
 }

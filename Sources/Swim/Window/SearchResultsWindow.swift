@@ -24,24 +24,22 @@ enum SearchInputPhase {
 /// hint and the results plate render in the full-width
 /// SearchBarWindow — a passive mirror of this window's state (ADR
 /// 0004); this window owns the tree and every bit of the logic.
+@MainActor
 class SearchResultsWindow: Window {
     override var availableModes: [WindowMode] { [.insert, .menu, .command] }
 
-    /// A file's freshness fingerprint — size + modification time
-    /// captured when the scan read it. A same-looking stat later means
-    /// the file's search data is still current (best-effort, like
-    /// every mtime scheme: a same-second, same-size edit is
-    /// invisible without a watcher, which this app deliberately
-    /// does not run).
-    private struct Fingerprint {
-        let size: Int
-        let mtime: Date
-    }
+    /// A file's freshness fingerprint at scan-read time — the ONE
+    /// stamping implementation (SwimCore's FileStamp: the file the
+    /// path RESOLVES to). A same-looking stat later means the file's
+    /// search data is still current (best-effort, like every mtime
+    /// scheme: a same-second, same-size edit is invisible without a
+    /// watcher, which this app deliberately does not run).
+    private typealias Fingerprint = FileStamp
 
-    /// What a background pass delivers: the search root (correctness
-    /// never depends on when the mailbox is consumed — polling is
-    /// space-local), the full flat result set, and the leaf files'
-    /// fingerprints at read time.
+    /// What a background pass delivers: the search root (the payload
+    /// says where it was taken, never where a later request pointed),
+    /// the full flat result set, and the leaf files' fingerprints at
+    /// read time.
     private typealias ScanPayload = (root: String, results: [SearchResult], stats: [String: Fingerprint])
 
     private(set) var results: [SearchResult] = []
@@ -69,20 +67,25 @@ class SearchResultsWindow: Window {
     /// read-only core data; this is window-owned scan state).
     private var fileStats: [String: Fingerprint] = [:]
     /// Session state exists — a search completed this app session.
-    /// Armed by pollSearch, disarmed by search() (a new query
+    /// Armed by searchLanded, disarmed by search() (a new query
     /// invalidates the old state; re-armed when its result lands).
     /// Reopening the space with state restores the tree in menu mode;
     /// only the session's first open lands in the query input.
     private(set) var hasSessionState: Bool = false
     /// The last EXECUTED search — query, extension filter and case
     /// flag; what the displayed tree answers to. Set by search();
-    /// newest-wins guarantees it matches whatever the mailbox holds,
+    /// newest-wins guarantees it matches the request the task is running,
     /// the same argument that puts the root in the payload. The
     /// refresh re-searches with it, the plate names it.
     private(set) var lastSpec = SearchSpec(query: "")
     var workingDirectory: String = ""
-    private(set) var isSearching: Bool = false
-    private var spinner = Spinner()
+    /// The scan in flight — an animated wait, shown by the bar.
+    private let scanWait = SpinnerWait()
+    var isSearching: Bool { scanWait.isActive }
+    /// The search bar, the mirror that shows this window's scan spinner:
+    /// it may stay visible while this window is hidden (a preview
+    /// maximize), so the wait animates on the bar's face.
+    weak var mirror: SearchBarWindow?
     /// A restore-time refresh is running: the STALE tree is deliberately
     /// not shown (showing it, then rebuilding, would visibly jump the
     /// cursor) — the body stays blank for the moment the refresh takes,
@@ -170,8 +173,7 @@ class SearchResultsWindow: Window {
     ///   saved tree returns in MENU mode — query in the plate, cursor
     ///   and expansions where they were — after a freshness walk;
     /// - a scan still in flight → menu mode with the scanning plate;
-    ///   the result lands into it when consumed (polling is
-    ///   space-local);
+    ///   the result lands on its own, whatever space is open then;
     /// - the session's first open → the query input (the editor's last
     ///   `/` query pre-runs, as it always has).
     func reopen(workingDirectory: String, prefillQuery: String?, advanced: Bool = false) {
@@ -256,29 +258,26 @@ class SearchResultsWindow: Window {
     /// session's query, delivering the updated full payload. Their
     /// old results leave the set, the new ones (possibly none — the
     /// file's branch then collapses away in the rebuild, because
-    /// SearchTree only materializes directories on paths to matched
-    /// files) take their place; fingerprints re-arm at read time.
-    /// Bumped by every search() — the freshness epoch. A refresh
-    /// captures it at start; its landing drops the payload when a
-    /// search has run since: the two tasks hold independent single
-    /// slots, and newest-wins works WITHIN a slot, not across — an
-    /// in-flight refresh computed from pre-search state must never
-    /// clobber the new search's results.
-    private var searchGeneration = 0
-    private var refreshGenAtStart = 0
+    /// The search task's generation when the refresh began. Its landing
+    /// drops the payload when a search has started since: the two tasks
+    /// hold independent single slots, and newest-wins works WITHIN a
+    /// slot, not across — an in-flight refresh computed from
+    /// pre-search state must never clobber the new search's results
+    /// (`BackgroundTask.generation`).
+    private var searchGenerationAtRefreshStart = 0
 
     private func startRefresh(changedPaths: [String]) {
         guard let rootPath = list.root?.path, !lastSpec.query.isEmpty else { return }
-        refreshGenAtStart = searchGeneration
+        searchGenerationAtRefreshStart = searchTask.generation
         let spec = lastSpec
         let oldResults = results
         let oldStats = fileStats
         let changed = Set(changedPaths)
-        refreshTask.start {
+        refreshTask.start({
             var results = oldResults.filter { !changed.contains($0.filePath) }
             var stats = oldStats
             for path in changedPaths {
-                if let scan = Self.readAndMatch(path: path, spec: spec) {
+                if let scan = SearchScan.readAndMatch(path: path, spec: spec) {
                     results.append(contentsOf: scan.matches)
                     // The refresh path fingerprints every READABLE
                     // file — the deliberate asymmetry with the scan
@@ -293,43 +292,20 @@ class SearchResultsWindow: Window {
                 }
             }
             return (root: rootPath, results: results, stats: stats)
-        }
-    }
-
-    /// ONE implementation of "read the file, match the spec,
-    /// fingerprint the read" — the scan and the per-file refresh
-    /// closures share it, so the spec's parameters (query, case)
-    /// cannot drift between the path that found a file's matches
-    /// and the path that re-reads it. Nil — unreadable or deleted;
-    /// the two callers own what that means (the scan skips
-    /// silently, the refresh drops the file's old results and
-    /// fingerprint). Static: both call sites are @Sendable
-    /// BackgroundTask closures that must not capture the window.
-    private static func readAndMatch(path: String, spec: SearchSpec) -> (matches: [SearchResult], fingerprint: Fingerprint)? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-              let content = String(data: data, encoding: .utf8) else { return nil }
-        let matches = SearchScan.matches(content: content, filePath: path, spec: spec)
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        return (
-            matches,
-            Fingerprint(
-                size: (attrs?[.size] as? NSNumber)?.intValue ?? data.count,
-                mtime: (attrs?[.modificationDate] as? Date) ?? Date())
-        )
+        }, delivering: refreshLanded)
     }
 
     /// The refresh landing: an in-place rebuild. The selection is
     /// preserved by its file anchor (see applyPayload) — matches may
     /// have shifted, the cursor stays with its file or clamps. A
     /// payload from before the latest search (the interleaving guard
-    /// above) is dropped here — consumed, never applied; either way
-    /// the hidden-restore state ends (a superseding search owns the
+    /// above) is dropped here — never applied; either way the
+    /// hidden-restore state ends (a superseding search owns the
     /// view with its scanning plate).
-    private func pollRefresh() {
-        guard let payload = refreshTask.consume() else { return }
+    private func refreshLanded(_ payload: ScanPayload) {
         let wasHiddenRestore = isRefreshing
         isRefreshing = false
-        guard refreshGenAtStart == searchGeneration else {
+        guard searchGenerationAtRefreshStart == searchTask.generation else {
             if wasHiddenRestore { dirty = true; delegate?.requestRender() }
             return
         }
@@ -337,12 +313,10 @@ class SearchResultsWindow: Window {
     }
 
     /// Size+mtime vs the recorded fingerprint; an unstattable file is
-    /// changed (deleted files must fall out of the tree).
+    /// changed (deleted files must fall out of the tree) — the shared
+    /// `FileStamp.changed` policy.
     private static func fileChanged(_ path: String, since fp: Fingerprint) -> Bool {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        guard let size = (attrs?[.size] as? NSNumber)?.intValue,
-              let mtime = (attrs?[.modificationDate] as? Date) else { return true }
-        return size != fp.size || mtime != fp.mtime
+        FileStamp.changed(onDisk: path, since: fp)
     }
 
     /// Every file leaf of the tree, in tree order.
@@ -435,7 +409,7 @@ class SearchResultsWindow: Window {
     /// lie that a search had run.
     var plateCountLine: String {
         if isSearching {
-            return " \(spinner.glyph) scanning "
+            return " \(scanWait.glyph) scanning "
         }
         if hasSessionState {
             return " \(results.count) matches (i/a: search/advanced) "
@@ -538,23 +512,23 @@ class SearchResultsWindow: Window {
         guard !spec.query.isEmpty else { return }
         workingDirectory = directory
         lastSpec = spec
-        // A new query invalidates the session state; pollSearch re-arms
-        // the flag when this search's result lands. The epoch bump also
-        // invalidates any refresh still in flight (see pollRefresh).
+        // A new query invalidates the session state; searchLanded re-arms
+        // the flag when this search's result lands. The search task's
+        // generation moves too, which invalidates any refresh still in
+        // flight (see refreshLanded).
         hasSessionState = false
-        searchGeneration += 1
         isRefreshing = false
         results = []
         fileStats = [:]
         list.root = nil
         list.reset()
-        isSearching = true
+        scanWait.begin(shownBy: mirror ?? self)
         dirty = true
 
         let dir = directory
-        searchTask.start { [dir, spec] in
+        searchTask.start({ [dir, spec] in
             var found = [SearchResult]()
-            var stats = [String: Fingerprint]()
+            var stats = [String: FileStamp]()
             let fm = FileManager.default
             let enumerator = fm.enumerator(atPath: dir)
             let excludedDirs: Set<String> = [".git", "node_modules", ".build", "build", "DerivedData"]
@@ -579,7 +553,7 @@ class SearchResultsWindow: Window {
                 }
                 let binaryExts: Set<String> = ["png", "jpg", "jpeg", "gif", "pdf", "zip", "gz", "o", "so", "dylib", "a"]
                 if binaryExts.contains(ext) { continue }
-                if let scan = Self.readAndMatch(path: fullPath, spec: spec) {
+                if let scan = SearchScan.readAndMatch(path: fullPath, spec: spec) {
                     let before = found.count
                     found.append(contentsOf: scan.matches)
                     if found.count > before {
@@ -593,18 +567,14 @@ class SearchResultsWindow: Window {
                 }
             }
             return (root: dir, results: found, stats: stats)
-        }
+        }, delivering: searchLanded)
     }
 
-    override func poll() {
-        pollSearch()
-        pollRefresh()
-    }
-
-    func pollSearch() {
-        guard let found = searchTask.consume() else { return }
-        isSearching = false
-        applyPayload(found, preservingCursor: false)
+    /// The scan's result: the fresh tree, cursor at the top — and the
+    /// session state exists from here on.
+    private func searchLanded(_ payload: ScanPayload) {
+        scanWait.end()
+        applyPayload(payload, preservingCursor: false)
         hasSessionState = true
     }
 
@@ -832,18 +802,4 @@ class SearchResultsWindow: Window {
 
 extension SearchResultsWindow: TreeListWindow {
     var treeList: TreeListController { list }
-}
-
-extension SearchResultsWindow {
-    /// Advances the scan's spinner — driven by the search BAR's
-    /// SpinnerWindow conformance (the renderer owns the animation:
-    /// this window may be hidden — a preview maximize — while the
-    /// bar still shows the glyph, so its own conformance is gone).
-    /// The tick's other half is the idle-loop keep-alive — the
-    /// anyDirty block it feeds keeps consuming landed scan results
-    /// while the user types nothing.
-    func tickSpinner() {
-        spinner.tick()
-        dirty = true
-    }
 }

@@ -1,5 +1,6 @@
 import Foundation
 
+@MainActor
 protocol WindowDelegate: AnyObject {
     func openFile(_ path: String)
     func openFileAtLine(_ path: String, line: Int)
@@ -23,10 +24,9 @@ protocol WindowDelegate: AnyObject {
     func updatePreview(path: String?, highlightLine: Int)
     func bufferClosed(_ buffer: EditorBuffer)
     func fileSaved()
-    /// A git-panel action (stage/unstage/discard) or an explorer FS edit
-    /// (create/delete/rename/copy) changed the worktree — the git-driven
-    /// decorations (status bar stats, editor gutter lines, explorer
-    /// name marks) should refetch.
+    /// A create/delete/rename/copy in the explorer changed the worktree
+    /// — the repository state should be read again. (The git panel's own
+    /// actions refresh through the manager directly.)
     func gitWorktreeChanged()
     /// A git-panel operation rewrote a working-tree file (a discard of
     /// the whole file or a hunk): any clean editor tab for it should be
@@ -37,7 +37,13 @@ protocol WindowDelegate: AnyObject {
     func reloadActiveBufferDiscardingEdits()
     func activeFileChanged()
     func requestClose(_ window: Window)
-    func requestGoToDefinition(line: Int, charUtf16: Int)
+    /// `gd` — go to the definition of the symbol under the asking
+    /// window's cursor, in the asking window's OWN document: the path
+    /// travels with the question, so an answer can never describe
+    /// another buffer (scratch editors have no document and do not ask).
+    /// The answer is applied by the app only while no input happened
+    /// since the question (Application's input epoch).
+    func requestGoToDefinition(path: String, line: Int, charUtf16: Int)
     /// `gb` — the target an editor window popped off ITS jump stack.
     /// Cross-file effects are app-owned: space switch, tab open,
     /// positioning (the same funnel as gd's landing). The stack itself

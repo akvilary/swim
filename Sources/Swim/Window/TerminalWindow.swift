@@ -1,6 +1,7 @@
 import Foundation
 import SwimCore
 
+@MainActor
 class TerminalWindow: Window {
     private enum LineKind {
         case stdout
@@ -8,20 +9,31 @@ class TerminalWindow: Window {
         case status
     }
 
-    private struct Entry {
+    /// One command and its output. A class for its identity alone: the
+    /// entry a running command was submitted under is found again when
+    /// the command lands, wherever the scrollback stands by then.
+    private final class Entry {
         let command: String
         var lines: [(text: String, kind: LineKind)]
+
+        init(command: String, lines: [(text: String, kind: LineKind)]) {
+            self.command = command
+            self.lines = lines
+        }
     }
 
     private var entries: [Entry] = []
+    /// The entry whose command is in flight — the one its output lands in.
+    private var running: Entry?
     private var history: [String] = []
     private var historyIndex = -1
     private var savedLiveInput = ""
     private var inputBuffer = ""
     private var inputCursorPos = 0
     private var scrollOffset = 0
-    private(set) var isRunning = false
-    private var spinner = Spinner()
+    /// The command in flight — an animated wait.
+    private let runWait = SpinnerWait()
+    var isRunning: Bool { runWait.isActive }
     var workingDirectory = ""
     private let runTask = BackgroundTask<Shell.Result>()
 
@@ -37,9 +49,10 @@ class TerminalWindow: Window {
         dirty = true
     }
 
-    override func poll() {
-        guard let result = runTask.consume() else { return }
-        isRunning = false
+    /// The command's result: its output fills the entry it was submitted
+    /// under, and the app resyncs with whatever the command changed.
+    private func commandLanded(_ result: Shell.Result) {
+        runWait.end()
 
         var lines: [(text: String, kind: LineKind)] = []
         if !result.stdout.isEmpty {
@@ -50,24 +63,37 @@ class TerminalWindow: Window {
             lines += result.stderr.split(separator: "\n", omittingEmptySubsequences: false)
                 .map { (String($0), LineKind.stderr) }
         }
-        if result.exitCode == -1 {
+        if result.exitCode == -1, result.stderr.isEmpty {
+            // Nothing came back to say why: the shell itself did not start.
+            // A reason in the standard error (a launch failure's, an output
+            // over the limit) speaks for itself and is already in the lines.
             lines.append(("sh: failed to start", .stderr))
         } else if result.exitCode != 0 {
             lines.append(("[exit \(result.exitCode)]", .status))
         }
-        if !lines.isEmpty, !entries.isEmpty {
-            entries[entries.count - 1].lines = lines
+        // The output goes to the entry the command was submitted under. A
+        // clear (Ctrl+L) or the trim may have taken it meanwhile — then
+        // the entry comes back with its output: a result is never dropped
+        // for lacking a place, and never lands under another command.
+        if let entry = running {
+            entry.lines = lines
+            if !entries.contains(where: { $0 === entry }) {
+                entries.append(entry)
+            }
         }
+        running = nil
         let dropped = trim()
         flatDirty = true
         // New output never repositions the view; trim must not shift what
         // is currently on screen.
         scrollOffset = max(0, scrollOffset - dropped)
         dirty = true
-        delegate?.requestRender()
         // Any finished command may have touched the repository or the open
-        // file (edit, rename, branch switch) — the app state must resync.
+        // file (edit, rename, branch switch) — the app state resyncs
+        // first, and the one paint after it shows both the output and
+        // what the command rewrote (a checkout, a formatter).
         delegate?.terminalCommandFinished()
+        delegate?.requestRender()
     }
 
     override func update() {
@@ -168,7 +194,7 @@ class TerminalWindow: Window {
     /// math so they cannot drift apart.
     private var promptText: String {
         if isRunning {
-            return " \(spinner.glyph) > "
+            return " \(runWait.glyph) > "
         }
         return " > "
     }
@@ -319,8 +345,10 @@ class TerminalWindow: Window {
             return
         }
 
-        entries.append(Entry(command: trimmed, lines: []))
-        isRunning = true
+        let entry = Entry(command: trimmed, lines: [])
+        entries.append(entry)
+        running = entry
+        runWait.begin(shownBy: self)
         flatDirty = true
         ensureFlat()
         // The submitted command becomes the top visible row — its result
@@ -330,9 +358,9 @@ class TerminalWindow: Window {
         dirty = true
 
         let workDir = workingDirectory
-        runTask.start {
-            Shell.run(executable: "/bin/sh", args: ["-c", trimmed], workDir: workDir.isEmpty ? nil : workDir)
-        }
+        runTask.start({
+            await Shell.run(executable: "/bin/sh", args: ["-c", trimmed], workDir: workDir.isEmpty ? nil : workDir)
+        }, delivering: commandLanded)
     }
 
     /// `cd` is not a real subprocess: each command runs in its own `/bin/sh`,
@@ -348,16 +376,15 @@ class TerminalWindow: Window {
             }
         }
         if arg.isEmpty {
-            arg = NSHomeDirectory()
+            arg = UserHome.path
         }
-        let expanded = (arg as NSString).expandingTildeInPath
+        let expanded = UserHome.expandTilde(arg)
         let combined = expanded.hasPrefix("/")
             ? expanded
             : workingDirectory + "/" + expanded
-        let normalized = BufferManager.normalize(combined)
+        let normalized = PathResolver.normalize(combined)
 
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue {
+        if PathResolver.isDirectory(normalized) {
             entries.append(Entry(command: command, lines: [(text: normalized, kind: .status)]))
             workingDirectory = normalized
         } else {
@@ -416,7 +443,7 @@ class TerminalWindow: Window {
             ? workingDirectory
             : (dirPart.hasPrefix("/")
                ? (dirPart.count > 1 ? String(dirPart.dropLast()) : "/")
-               : BufferManager.normalize(workingDirectory + "/" + dirPart))
+               : PathResolver.normalize(workingDirectory + "/" + dirPart))
 
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: base)) ?? [])
             .filter { $0.hasPrefix(namePart) && (!$0.hasPrefix(".") || namePart.hasPrefix(".")) }
@@ -453,13 +480,5 @@ class TerminalWindow: Window {
             if prefix.isEmpty { break }
         }
         return String(prefix)
-    }
-}
-
-extension TerminalWindow: SpinnerWindow {
-    var spinnerActive: Bool { visible && isRunning }
-    func tickSpinner() {
-        spinner.tick()
-        dirty = true
     }
 }

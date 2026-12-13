@@ -6,6 +6,7 @@ import Testing
 /// the target at ~1/3 of the content height, clamped at both buffer
 /// edges; ensureCursorVisible keeps the minimal edge clamp for motions.
 /// Geometry 80×31, no header plate → contentHeight 31, 1/3 floor 10.
+@MainActor
 struct EditorJumpRevealTests {
 
     @Test func goToPositionRevealsAtThird() {

@@ -7,54 +7,50 @@
 import Foundation
 import SwimCore
 
-class Application: WindowDelegate {
+@MainActor
+class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
     private let terminal = Terminal.shared
     private let spaces = Spaces()
+    /// False once a key command or a termination signal asked the editor
+    /// to leave; the keys job ends when it sees it.
     private var running = true
     private var lspClients: [String: LSPClient] = [:]
-    /// Executables discovered at launch, per server key — the lazy
-    /// start's input (lspClient(for:) spawns on first use).
-    private var lspExecutables: [String: String] = [:]
     /// The workspace root given to every lazily started server.
     private var lspRootPath = ""
-    private var pendingTokenRefresh: (path: String, earliest: TimeInterval)?
+    /// The debounced semantic-tokens refresh after an edit: one slot, the
+    /// last edit wins (scheduleTokenRefresh cancels the wait before it).
+    private var tokenRefresh: Task<Void, Never>?
     /// A "the user just arrived" signal is pending: focus events (OS
     /// focus reporting, internal focus landing on the editor window)
-    /// only REQUEST the external-change sweep; the run loop runs it at
-    /// the top of the next iteration — between keys, never inside key
-    /// handling. `EditorBuffer` is a class: a sweep executed inside
+    /// only REQUEST the external-change sweep; the event that is being
+    /// handled runs it at its tail (sweepWorldIfRequested) — between
+    /// handlers, never inside one. `EditorBuffer` is a class: a sweep
+    /// executed inside
     /// `focus()` would swap `buffers` slots under code holding
     /// references to the old instances. This is vim's doctrine —
     /// `checktime` from an autocmd is postponed to a harmless moment
     /// (ADR 0001).
     private var worldCheckPending = false
+    /// False until the first frame is painted: a result that lands during
+    /// boot changes state but must not paint.
+    private var booted = false
     private lazy var renderer = Renderer(terminal: terminal)
 
-    /// Git info for the status bar: branch + added/deleted lines of the
-    /// working tree (git diff HEAD --numstat) and of the open file —
-    /// fetched in the background on file save / open / tab switch.
-    /// The same fetch feeds the git-driven decorations: line-level
-    /// status of the open file (editor gutter numbers) and the
-    /// per-file marks of the explorer (name coloring).
-    private struct GitStats {
-        var branch: String?
-        var added = 0
-        var deleted = 0
-        var fileAdded = 0
-        var fileDeleted = 0
-        /// The file the line-level status below was computed for (the
-        /// active file at request time); the result is applied to its
-        /// tab even if the user switched away mid-fetch.
-        var filePath: String?
-        var fileIsNew = false
-        var fileStaged: Set<Int> = []
-        var fileUnstaged: Set<Int> = []
-        /// Explorer name marks by absolute path (the explorer's own view
-        /// of the tree), classified by the shared SwimCore
-        /// `GitChangeClass`.
-        var marks: [String: GitChangeClass] = [:]
-    }
-    private let gitStatsTask = BackgroundTask<GitStats>()
+    /// The one owner of the repository state and the one door to git:
+    /// every git-driven surface reads what landed in it — the status
+    /// bar's branch and numbers, the panel's list, the log's plate, the
+    /// explorer's marks, the editor's gutter.
+    private let git: GitManager
+
+    /// The `gd` question being waited for, nil when there is none. Any
+    /// key clears it (handleGlobalKey — the one funnel), so an answer is
+    /// acted on exactly while the user has done nothing since it was
+    /// asked: a jump that lands after the user moved on would land under
+    /// their hands — under a modal prompt, a half-typed command, an armed
+    /// operator, another window — and everything that makes such a
+    /// landing dangerous requires a key. The answer names its question;
+    /// one nobody waits for any more is dropped.
+    private var pendingDefinition: UUID?
 
     private var halfScreenWindow: Window?
     /// The boot reveal waits for the first layout (see init: geometry
@@ -98,7 +94,38 @@ class Application: WindowDelegate {
     private let command = CommandWindow()
     private let terminalWindow = TerminalWindow()
 
-    init(filePath: String? = nil) {
+    init(filePath: String? = nil, rootContext: RootContext = RootContext(isRoot: false)) {
+        // The CLI argument is a user-typed path: resolve it the way a
+        // buffer entry does — a leading `~` is the SESSION home (the
+        // invoking user's under elevation), not the real uid's passwd
+        // entry Foundation's own expansion would use. Expanded and
+        // classified ONCE here; the buffer entry re-applies the same
+        // idempotent rule.
+        let argument = filePath.map { UserHome.expandTilde($0) }
+        let argumentIsDirectory = argument.map(PathResolver.isDirectory) ?? false
+
+        var startDir = FileManager.default.currentDirectoryPath
+        if let path = argument, argumentIsDirectory {
+            // The CLI argument may be relative (`swim .`); the LSP root and
+            // explorer paths must be absolute.
+            startDir = PathResolver.normalize(path)
+        }
+        // Before anything can ask: the owner of the repository state —
+        // every git query runs in the launch directory — handed to
+        // every window that reads it or runs git, and the root every
+        // language server will get. The file opened just below reports
+        // through the active-file funnel on the spot, and that report
+        // needs both.
+        git = GitManager(workingDirectory: startDir)
+        git.delegate = self
+        statusBar.git = git
+        gitPanel.git = git
+        gitBranches.git = git
+        gitLog.git = git
+        command.git = git
+        fileExplorer.git = git
+        lspRootPath = startDir
+
         let editorSpace = Space(id: "editor", delegate: self)
         editorSpace.addWindow("fileExplorer", fileExplorer)
         editorSpace.addWindow("tabBar", tabBar)
@@ -117,6 +144,7 @@ class Application: WindowDelegate {
         searchSpace.addWindow("preview", preview)
         searchSpace.addWindow("statusBar", statusBar)
         searchBar.source = searchResults
+        searchResults.mirror = searchBar
 
         spaces.addSpace(editorSpace)
         spaces.addSpace(searchSpace)
@@ -124,15 +152,8 @@ class Application: WindowDelegate {
 
         tabBar.tabsSource = editor
 
-        var startDir = FileManager.default.currentDirectoryPath
-        if let path = filePath, isDirectory(path) {
-            // The CLI argument may be relative (`swim .`); the LSP root and
-            // explorer paths must be absolute.
-            startDir = BufferManager.normalize(path)
-        }
-
         var fileToOpen: String?
-        if let path = filePath, !isDirectory(path) {
+        if let path = argument, !argumentIsDirectory {
             fileToOpen = path
             editor.openFile(path)
         } else {
@@ -142,13 +163,25 @@ class Application: WindowDelegate {
             // behind it and is replaced by the first opened file.
             editor.newFile()
         }
+        // The elevated session's persistent signal: the red badge in
+        // the status bar, set once (the elevation state cannot change
+        // mid-session). No IDENTITY notice — the user typed sudo
+        // themselves; a one-shot message would explain their own
+        // action back to them (ADR 0005 records it as the rejected
+        // alternative). A FUNCTION failure is different: the git
+        // bridge's absence surfaces once through the transient error
+        // line — a degraded function is an error report, not
+        // identity, and takes the channel any startup error would.
+        statusBar.isRootSession = rootContext.isRoot
+        if rootContext.isGitBridgeDegraded {
+            editor.lastError = rootContext.gitBridgeNotice
+        }
         updateStatusBar()
 
         fileExplorer.visible = true
         editor.visible = fileToOpen != nil
         tabBar.visible = fileToOpen != nil
         statusBar.visible = true
-        fileExplorer.loadDirectory(startDir)
         // `swim file.swift`: the tree is fresh — point it at the opened
         // file. The reveal itself is DEFERRED to run()'s first frame
         // (bootRevealPending): reveal's view adjustments (the vertical
@@ -157,21 +190,23 @@ class Application: WindowDelegate {
         // still 0×0 — geometry against zero is what once scrolled the
         // boot tree past its own end.
         bootRevealPending = fileToOpen != nil
-        gitPanel.workingDirectory = startDir
 
         // Initial window stack: explorer at the bottom, editor on top of it
         // when a file was opened from the command line.
         windowStack = [fileExplorer]
         if fileToOpen != nil { windowStack.append(editor) }
 
-        setupLSP(rootPath: startDir)
-        fetchGitStats()
+        // With a file opened above, the active-file funnel already asked
+        // to decorate it — but nothing is decorated before a status
+        // lands, so the repository is read once here either way: the
+        // status bar wants the branch with or without an open file.
+        git.refresh(inspecting: editor.filePath)
 
         spaces.current.focused = fileToOpen != nil ? editor : fileExplorer
         spaces.current.updateFocusStates()
     }
 
-    func run() {
+    func run() async {
         terminal.setup()
 
         if terminal.isTooSmall {
@@ -184,6 +219,11 @@ class Application: WindowDelegate {
             return
         }
 
+        // Boot work waits on children (see boot): during those waits
+        // results may land, and none of them may paint — requestRender
+        // holds until the first frame is out.
+        await boot()
+
         // The first frame is the terminal-size reaction applied to the
         // startup size — the same pipeline a resize goes through. The
         // boot reveal runs BETWEEN the layout and the paint: the
@@ -194,326 +234,264 @@ class Application: WindowDelegate {
         relayout()
         if bootRevealPending {
             bootRevealPending = false
-            revealActiveFileInExplorer()
+            await revealActiveFileInExplorerNow()
         }
-        spaces.current.update()
-        render()
+        repaint()
+        booted = true
 
-        while running {
-            pollLSP()
-            pollGitStats()
-            tickSpinners()
-            // The arrival-requested external-change sweep runs HERE — at
-            // the top of an iteration, between keys (the flag may have
-            // been set mid-key-handling by the focus funnels). Same
-            // doctrine as pollLSP/pollGitStats: consume state, then let
-            // input processing act on the freshest world. This caller is
-            // the only one that paints after the sweep: no key, no
-            // render tail behind it.
-            if worldCheckPending {
-                worldCheckPending = false
-                if !checkTimestamps().isEmpty {
-                    spaces.current.update()
-                    render()
-                }
-            }
-            if terminal.hasTerminationEvent {
-                // Graceful exit on SIGHUP/SIGTERM/SIGINT (terminal
-                // closed, kill, external) — through the SAME tail as
-                // `:qa`: LSP clients stop()'d, terminal restored.
-                // Dying by the default disposition instead would leave
-                // the user's shell in raw mode on the alt screen and
-                // orphan the language servers.
-                terminal.consumeTerminationEvent()
-                running = false
-            }
-            if terminal.hasResizeEvent {
-                terminal.consumeResizeEvent()
-                if terminal.isTooSmall {
-                    // Below the minimum the layout is refused, not
-                    // degraded: the overlay replaces the frame and
-                    // input keeps working (':q' must still exit). The
-                    // overlay repaints on EVERY resize event while
-                    // small — event-driven, not per-iteration — so the
-                    // message re-centers as the terminal keeps
-                    // shrinking; the render() gate (terminalTooSmall)
-                    // is what protects the idle loop rate.
-                    terminalTooSmall = true
-                    renderTooSmallOverlay()
-                } else {
-                    terminalTooSmall = false
-                    relayoutAndRepaint()
-                }
-            }
-            if terminal.bytesAvailable() {
-                if let key = Key.parse(from: terminal) {
-                    // Consume completed background results before the key
-                    // is handled: handlers must act on the freshest state,
-                    // otherwise key/result interleaving is nondeterministic
-                    // (a navigation move could land on a stale list).
-                    spaces.current.pollWindows()
-                    // Focus events are not keys in the vim-grammar
-                    // sense: they are intercepted before any routing, so
-                    // pending normal-mode sequences survive a window
-                    // switch mid-sequence, status-bar messages are not
-                    // cleared, and no window ever sees them (the built-in
-                    // terminal would otherwise forward garbage to its
-                    // child). FocusLost is parsed to keep it out of
-                    // `.unknown`; nothing in swim reacts to it yet.
-                    switch key {
-                    case .focusGained: worldCheckPending = true
-                    case .focusLost: break
-                    default: handleGlobalKey(key)
-                    }
-                    // The status bar mirrors the focused window (mode,
-                    // cursor) — resync after every key so focus moves from
-                    // toggles, Tab cycling and space switches are reflected
-                    // even when their handlers don't update it themselves.
-                    updateStatusBar()
-                }
-                spaces.current.update()
-                render()
-            }
+        // Three jobs on this actor, taking turns (an actor runs one job at
+        // a time, and none of them suspends in the middle of touching
+        // state), each fed by an event of its own:
+        //
+        //   the keys — the input has its own thread (InputReader), so this
+        //   actor never sits in a blocking read; each key is handled to
+        //   completion, in order;
+        //   the terminal's resizes, and its termination signals — each a
+        //   self-pipe read by Dispatch (Terminal.signalEvents).
+        //
+        // Nothing wakes on a timer to look for work: an idle editor runs
+        // no job at all. Whichever job ends first (a quit, a termination
+        // signal, end of input) cancels the others.
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.consumeKeys() }
+            group.addTask { await self.consumeResizes() }
+            group.addTask { await self.consumeTerminationSignals() }
+            await group.next()
+            group.cancelAll()
         }
-
+        // Every server is stopped and waited for before the terminal is
+        // let go: each gets its input closed and SIGTERM, and at most a
+        // second before SIGKILL — in parallel, so the exit takes the
+        // slowest one, not their sum.
         for (_, client) in lspClients { client.stop() }
+        await withTaskGroup(of: Void.self) { group in
+            for (_, client) in lspClients {
+                group.addTask { await client.settled() }
+            }
+        }
         terminal.restore()
     }
 
-    /// Overlapping fetches are safe without call-site bookkeeping:
-    /// `BackgroundTask` is newest-wins (a start while a fetch runs
-    /// queues the latest request and drops the superseded result).
-    private func fetchGitStats() {
-        let dir = gitPanel.workingDirectory.isEmpty
-            ? FileManager.default.currentDirectoryPath
-            : gitPanel.workingDirectory
-        let filePath = editor.filePath
-        gitStatsTask.start {
-            let branchResult = Shell.git(["rev-parse", "--abbrev-ref", "HEAD"], workDir: dir)
-            guard branchResult.exitCode == 0 else {
-                return GitStats(branch: nil)
+    /// The keys job: every key the input thread hands over, handled to
+    /// completion and in order. Returns when the input ends or `running`
+    /// is cleared by a key command (a quit).
+    private func consumeKeys() async {
+        for await key in InputReader.start() {
+            // Focus events are not keys in the vim-grammar
+            // sense: they are intercepted before any routing, so
+            // pending normal-mode sequences survive a window
+            // switch mid-sequence, status-bar messages are not
+            // cleared, and no window ever sees them (the built-in
+            // terminal would otherwise forward garbage to its
+            // child). FocusLost is parsed to keep it out of
+            // `.unknown`; nothing in swim reacts to it yet.
+            switch key {
+            case .focusGained: worldCheckPending = true
+            case .focusLost: break
+            default: handleGlobalKey(key)
             }
-            let name = branchResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            var stats = GitStats(branch: name.isEmpty ? nil : name)
-
-            let rootResult = Shell.git(["rev-parse", "--show-toplevel"], workDir: dir)
-            let root = rootResult.exitCode == 0
-                ? BufferManager.normalize(rootResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
-                : dir
-
-            let numstat = Shell.git(["diff", "HEAD", "--numstat"], workDir: dir)
-            for line in numstat.stdout.split(separator: "\n") {
-                let cols = line.split(separator: "\t")
-                guard cols.count >= 3 else { continue }
-                let a = Int(cols[0]) ?? 0
-                let d = Int(cols[1]) ?? 0
-                stats.added += a
-                stats.deleted += d
-                if let filePath, BufferManager.normalize(root + "/" + cols[2]) == filePath {
-                    stats.fileAdded = a
-                    stats.fileDeleted = d
-                }
-            }
-
-            // Full status through the shared SwimCore parser: feeds the
-            // explorer name marks (every changed file) and the open
-            // file's XY class. Porcelain paths are repo-root-relative;
-            // `--untracked-files=all` lists each file inside an
-            // untracked directory instead of the collapsed `?? dir/`
-            // entry — the tree shows files, not the directory mark.
-            let porcelain = Shell.git(["status", "--porcelain", "-z", "--untracked-files=all"],
-                                      workDir: dir).stdout
-
-            // Two coordinate systems meet here: git reports repo-root-
-            // relative paths (root — as git resolves it, possibly past a
-            // symlinked cwd), while the explorer tree and editor paths
-            // live in the user's view of `dir`. Marks are keyed in the
-            // explorer's view — dir + the path's remainder below dir —
-            // so both a subdirectory root and a symlinked root resolve;
-            // the fallback (dir not under root) keys by the repo path.
-            let realRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
-            let realDir = URL(fileURLWithPath: dir).resolvingSymlinksInPath().path
-            let realFile = filePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
-            let subRel: String?
-            if realDir == realRoot {
-                subRel = ""
-            } else if realDir.hasPrefix(realRoot + "/") {
-                subRel = String(realDir.dropFirst(realRoot.count))
-            } else {
-                subRel = nil
-            }
-
-            var openXY: (x: Character, y: Character)?
-            for entry in Porcelain.parse(porcelain) {
-                let key: String?
-                if let subRel {
-                    if subRel.isEmpty {
-                        key = dir + "/" + entry.path
-                    } else if entry.path.hasPrefix(subRel.dropFirst() + "/") {
-                        key = dir + "/" + String(entry.path.dropFirst(subRel.count))
-                    } else {
-                        key = nil  // elsewhere in the repo — not in the tree
-                    }
-                } else {
-                    key = root + "/" + entry.path
-                }
-                if let filePath, let realFile,
-                   root + "/" + entry.path == filePath || realRoot + "/" + entry.path == realFile {
-                    openXY = (entry.x, entry.y)
-                }
-                if let key, let cls = entry.changeClass {
-                    stats.marks[key] = cls
-                }
-            }
-
-            guard let filePath, let realFile else { return stats }
-            stats.filePath = filePath
-            // Pathspec relative to the repo root, resolved through
-            // symlinks first (git's root is the resolved one); the
-            // view-relative fallback covers roots git reports verbatim.
-            guard let rel = realFile.hasPrefix(realRoot + "/")
-                ? String(realFile.dropFirst(realRoot.count + 1))
-                : filePath.hasPrefix(root + "/") ? String(filePath.dropFirst(root.count + 1)) : nil
-            else { return stats }
-
-            // Green in its entirety only when untracked — a staged add
-            // is staged through and through (the cached diff covers the
-            // whole file), AM keeps its unstaged hunks on the staged base.
-            let isNewFile = openXY != nil && openXY!.x == "?" && openXY!.y == "?"
-            stats.fileIsNew = isNewFile
-
-            // Untracked files never appear in `git diff` — for the open
-            // file show its whole content as additions.
-            if let xy = openXY, xy.x == "?" && xy.y == "?",
-               let text = try? String(contentsOfFile: filePath, encoding: .utf8),
-               !text.isEmpty {
-                stats.fileAdded = text.split(separator: "\n", omittingEmptySubsequences: false).count
-            }
-
-            // Line-level hunks for the gutter. Unstaged (working tree vs
-            // index) is always fetched — a staged add can carry worktree
-            // edits on top (AM). Staged hunks are fetched for everything
-            // tracked-or-staged; only an untracked file is green in its
-            // entirety.
-            let spec = ":(top,literal)" + rel
-            stats.fileUnstaged = HunkLines.changedLines(
-                Shell.git(["diff", "--unified=0", "--", spec], workDir: dir)
-                    .stdout.split(separator: "\n", omittingEmptySubsequences: false))
-            if !isNewFile {
-                stats.fileStaged = HunkLines.changedLines(
-                    Shell.git(["diff", "--cached", "--unified=0", "--", spec], workDir: dir)
-                        .stdout.split(separator: "\n", omittingEmptySubsequences: false))
-            }
-            return stats
+            // The sweep a key (or a focus funnel inside its handler)
+            // requested runs between handlers — never inside one.
+            sweepWorldIfRequested()
+            // The status bar mirrors the focused window (mode,
+            // cursor) — resync after every key so focus moves from
+            // toggles, Tab cycling and space switches are reflected
+            // even when their handlers don't update it themselves.
+            updateStatusBar()
+            repaint()
+            if !running { break }
         }
+    }
+
+    /// The resizes job: one event per burst of SIGWINCH, for as long as the
+    /// editor runs.
+    private func consumeResizes() async {
+        for await _ in terminal.resizes {
+            resized()
+        }
+    }
+
+    /// The termination job: the first SIGHUP/SIGTERM/SIGINT ends the editor
+    /// through the same tail as `:qa`.
+    private func consumeTerminationSignals() async {
+        for await _ in terminal.terminations {
+            running = false
+            return
+        }
+    }
+
+    /// The terminal changed size. Below the minimum the layout is refused,
+    /// not degraded: the overlay replaces the frame and input keeps working
+    /// (`:q` must still exit) — and repaints on every resize while small, so
+    /// the message re-centers as the terminal keeps shrinking.
+    private func resized() {
+        terminal.refreshSize()
+        if terminal.isTooSmall {
+            terminalTooSmall = true
+            renderTooSmallOverlay()
+        } else {
+            terminalTooSmall = false
+            relayoutAndRepaint()
+        }
+    }
+
+    /// The external-change sweep a focus funnel requested while a handler
+    /// ran (focus landing on the editor, a focus-gained event) — between
+    /// handlers, never inside one: `EditorBuffer` is a class, and a sweep
+    /// inside `focus()` would swap buffer instances under code still
+    /// holding them. Vim's `checktime` doctrine (ADR 0001).
+    ///
+    /// A focus is also the arrival from outside — another terminal,
+    /// another tool — so it asks first the one question that costs
+    /// nothing: did HEAD move? The sweep runs right after it, and
+    /// whatever the sweep finds — a reloaded tab, a changed listing —
+    /// asks for the repository itself, a reading the answer then leaves
+    /// alone (one arrival, one reading). A finished command needs no
+    /// question: it reads the repository whole anyway.
+    private func sweepWorldIfRequested() {
+        guard worldCheckPending else { return }
+        worldCheckPending = false
+        git.refreshIfHeadMoved()
+        sweepExternalChanges(reads: false)
+    }
+
+    /// The one external-change sweep, in the parts every trigger
+    /// shares: the open tabs, now, and the explorer's loaded
+    /// directories, on their own (their listings wait on git; that part
+    /// repaints by itself when it lands).
+    ///
+    /// The repository is read ONCE per trigger, however many reasons to
+    /// read it turn up — and there are three: the trigger itself (a
+    /// finished command may have changed anything), a tab the sweep
+    /// reloaded (its gutter, the marks, the panel's list), and a
+    /// listing of the explorer that changed (a file from outside is new
+    /// git state). Whoever asks first reads and the rest stand down —
+    /// the manager's own rule (`refresh(inspecting:unlessAskedSince:)`):
+    /// a request made since this sweep began stands for them. A second
+    /// request on top of one already made is not a second reading's
+    /// worth — it only supersedes the first, which then runs to
+    /// completion for nothing.
+    private func sweepExternalChanges(reads: Bool) {
+        let asked = git.generation
+        let reloaded = checkTimestamps()
+        Task {
+            if await fileExplorer.refreshChangedDirectories() {
+                git.refresh(inspecting: editor.filePath, unlessAskedSince: asked)
+            }
+        }
+        if reads || !reloaded.isEmpty {
+            git.refresh(inspecting: editor.filePath)
+        }
+    }
+
+    /// The directory the session started in (`swim .` resolves it): the
+    /// terminal and the search run here — and so does every git query,
+    /// so the manager's directory is the one spelling of it.
+    private var startDirectory: String { git.workingDirectory }
+
+    /// The repository's status landed (`GitManager`, see ADR 0007):
+    /// the panel rebuilds its list from it, and the log's plate — the
+    /// branch it reads as it is drawn — repaints. The status bar waits
+    /// for the decorations: its branch and its numbers are then from
+    /// one reading.
+    func gitStatusDidChange(_ git: GitManager) {
+        gitPanel.gitStatusDidChange()
+        if gitLog.visible { gitLog.dirty = true }
+        requestRender()
     }
 
     /// Every window showing a FileTree tree. The git name-marks fan
     /// out to all of them through one loop — a new tree window
     /// connects by conforming to TreeListWindow and joining this list
-    /// (the SpinnerWindow precedent), not by growing this controller.
+    /// (the connect-by-conforming doctrine), not by growing this
+    /// controller.
     private var treeWindows: [TreeListWindow] { [fileExplorer, searchResults] }
 
-    private func pollGitStats() {
-        guard let stats = gitStatsTask.consume() else { return }
-        var anyChange = false
-        if statusBar.branch != stats.branch
-            || statusBar.branchAdded != stats.added
-            || statusBar.branchDeleted != stats.deleted
-            || statusBar.fileAdded != stats.fileAdded
-            || statusBar.fileDeleted != stats.fileDeleted {
-            statusBar.branch = stats.branch
-            statusBar.branchAdded = stats.added
-            statusBar.branchDeleted = stats.deleted
-            statusBar.fileAdded = stats.fileAdded
-            statusBar.fileDeleted = stats.fileDeleted
-            statusBar.dirty = true
-            anyChange = true
-        }
+    /// The decorations landed: the active tab's line status, every
+    /// tree's name marks, and the status bar — which reads them as it
+    /// is drawn, next to the branch of the latest status.
+    func gitDecorationsDidChange(_ git: GitManager) {
+        statusBar.dirty = true
 
-        // Editor git gutter: the fetch ran for one file; the result
-        // lands on its tab even when the user switched away mid-fetch
-        // (the switch itself started a fresh fetch for the new file).
+        // Editor git gutter: the read ran for one file; the result
+        // lands on its tab even when the user switched away meanwhile
+        // (the switch itself started a fresh read for the new file).
+        let stats = git.decorations
         if let path = stats.filePath {
             let status = GitLineStatus(isNewFile: stats.fileIsNew,
                                        staged: stats.fileStaged,
                                        unstaged: stats.fileUnstaged)
-            if editor.applyGitLineStatus(status, for: path) {
-                anyChange = true
-            }
+            editor.applyGitLineStatus(status, for: path)
         }
         // Git name-coloring marks: one door, every tree window — the
         // file rows color through the shared row pipeline, so the
         // trees look identical by construction.
         for tree in treeWindows {
-            if tree.setGitMarks(stats.marks) {
-                anyChange = true
-            }
+            tree.setGitMarks(stats.marks)
         }
+        requestRender()
+    }
 
-        if anyChange {
-            spaces.current.update()
-            render()
+    // MARK: - LSP results (LSPClientDelegate — each arrives on its own, in order)
+
+    private func scheduleTokenRefresh(path: String, key: String) {
+        tokenRefresh?.cancel()
+        tokenRefresh = Task { await self.refreshTokensLater(path: path, key: key) }
+    }
+
+    /// Waits out the debounce, then asks for fresh semantic tokens —
+    /// only if nothing newer was scheduled and the server is ready.
+    private func refreshTokensLater(path: String, key: String) async {
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled, let client = lspClients[key], client.isReady else { return }
+        client.requestSemanticTokens(uri: fileURI(path))
+    }
+
+    func lspClient(_ client: LSPClient, didProvide tokens: [SemanticToken], for uri: String) {
+        guard let target = editor.findBuffer(forNormalizedPath: pathFromUri(uri)) else { return }
+        if editor.applySemanticTokens(tokens, to: target) {
+            requestRender()
         }
     }
 
-    private func pollLSP() {
-        // Debounced semantic tokens refresh after edits
-        if let refresh = pendingTokenRefresh, Date().timeIntervalSince1970 >= refresh.earliest {
-            pendingTokenRefresh = nil
-            if let key = lspClientKey(for: refresh.path),
-               let client = lspClients[key], client.isReady {
-                client.requestSemanticTokens(uri: fileURI(refresh.path))
-            }
+    func lspClient(_ client: LSPClient, didPublish diagnostics: [LSPDiagnostic], for uri: String) {
+        // Only current publications reach here: the client drops a
+        // publish older than the version it last sent.
+        guard let target = editor.findBuffer(forNormalizedPath: pathFromUri(uri)) else { return }
+        if editor.applyDiagnostics(diagnostics, to: target) {
+            updateStatusBar()
+            requestRender()
         }
+    }
 
-        for (_, client) in lspClients {
-            if let pending = client.takePendingTokens() {
-                let path = pathFromUri(pending.uri)
-                guard let target = editor.findBuffer(forNormalizedPath: path) else { continue }
-                if editor.applySemanticTokens(pending.tokens, to: target) {
-                    spaces.current.update()
-                    render()
-                }
-            }
-            for pending in client.takePendingDiagnostics() {
-                // A publish tagged with a version older than what we last
-                // sent describes superseded content — drop it instead of
-                // flashing stale underlines at the user.
-                if let version = pending.version,
-                   let lastSent = client.lastSentVersion(for: pending.uri),
-                   version < lastSent {
-                    continue
-                }
-                let path = pathFromUri(pending.uri)
-                guard let target = editor.findBuffer(forNormalizedPath: path) else { continue }
-                if editor.applyDiagnostics(pending.diagnostics, to: target) {
-                    updateStatusBar()
-                    spaces.current.update()
-                    render()
-                }
-            }
-            if let result = client.takePendingDefinition() {
-                switch result {
-                case .notFound:
-                    editor.lastError = "No definition found"
-                    updateStatusBar()
-                    spaces.current.update()
-                    render()
-                case .found(let definition):
-                    performDefinitionJump(definition)
-                }
-            }
+    func lspClient(_ client: LSPClient, didAnswer question: UUID, with result: LSPDefinitionResult) {
+        // The answer names its question: it is acted on only while that
+        // is the one being waited for. Anything the user did in between
+        // (a modal prompt, another window, a half-typed command, an
+        // armed operator, a moved cursor) cleared it, and the answer is
+        // dropped silently — `gd` again re-asks.
+        guard pendingDefinition == question else { return }
+        pendingDefinition = nil
+        switch result {
+        case .notFound:
+            editor.lastError = "No definition found"
+            updateStatusBar()
+        case .found(let definition):
+            performDefinitionJump(definition)
         }
+        // A jump that landed on the editor requested the external-change
+        // sweep (the focus funnel): it runs here, in the job that asked.
+        sweepWorldIfRequested()
+        repaint()
     }
 
     private func performDefinitionJump(_ definition: LSPDefinition) {
         let path = pathFromUri(definition.uri)
         guard !path.isEmpty else { return }
-        // Snapshot at the moment the jump actually happens (not at the
-        // gd keypress) — a notFound response leaves the stack clean.
-        editor.recordJumpPosition()
-        jump(to: path, line: definition.line, colUtf16: definition.charUtf16)
+        // A recording jump (EditorWindow.recordingJump): the gb return
+        // point is the position just before the jump, pushed only once
+        // the jump happened.
+        editor.recordingJump { jump(to: path, line: definition.line, colUtf16: definition.charUtf16) }
     }
 
     func requestGoBack(path: String, line: Int, colUtf16: Int) {
@@ -521,25 +499,30 @@ class Application: WindowDelegate {
     }
 
     /// Tab-aware jump: opens or switches to the target file's tab (no reload
-    /// of unsaved buffers) and positions the cursor.
-    private func jump(to path: String, line: Int, colUtf16: Int) {
+    /// of unsaved buffers) and positions the cursor. Returns false when
+    /// the target was refused — a directory: the status bar carries the
+    /// error, and neither the tab nor the cursor moved.
+    @discardableResult
+    private func jump(to path: String, line: Int, colUtf16: Int) -> Bool {
         if spaces.current.id != "editor" {
             switchToSpace("editor")
         }
-        if path != editor.filePath {
-            openFileInEditor(path)
+        // A refused target (it became a directory on disk) lands on the
+        // status bar — no cursor move for a jump that did not happen.
+        if path != editor.filePath, !openFileInEditor(path) {
+            repaint()
+            return false
         }
         editor.goToPosition(line: line, colUtf16: colUtf16)
         updateStatusBar()
-        spaces.current.update()
-        render()
+        repaint()
+        return true
     }
 
-    func requestGoToDefinition(line: Int, charUtf16: Int) {
-        guard let path = editor.filePath else {
-            editor.lastError = "Unnamed buffer — save the file first"
-            return
-        }
+    /// The document comes from the asking window (an unnamed one is
+    /// refused before this is reached); the answer comes back through
+    /// lspClient(_:didAnswer:with:), naming the question asked here.
+    func requestGoToDefinition(path: String, line: Int, charUtf16: Int) {
         // Deliberately the EXISTING session only (no lspClient(for:)
         // restart here): starting servers belongs to the activation
         // funnel alone — a restart from `gd` would create a half-alive
@@ -554,7 +537,9 @@ class Application: WindowDelegate {
             editor.lastError = "LSP server is not ready"
             return
         }
-        client.requestDefinition(uri: fileURI(path), line: line, character: charUtf16)
+        let question = UUID()
+        pendingDefinition = question
+        client.requestDefinition(id: question, uri: fileURI(path), line: line, character: charUtf16)
     }
 
     /// The one construction point of LSP document URIs — the mirror of
@@ -566,80 +551,49 @@ class Application: WindowDelegate {
     /// incremental sync). Not percent-encoded — the symmetric decode in
     /// pathFromUri tolerates it; exotic paths are a known shared edge.
     private func fileURI(_ path: String) -> String {
-        "file://" + BufferManager.normalize(path)
+        "file://" + PathResolver.normalize(path)
     }
 
     private func pathFromUri(_ uri: String) -> String {
         guard uri.hasPrefix("file://") else { return uri }
         if let url = URL(string: uri), url.scheme == "file" {
-            return BufferManager.normalize(url.path)
+            return PathResolver.normalize(url.path)
         }
-        return BufferManager.normalize(String(uri.dropFirst("file://".count)))
+        return PathResolver.normalize(String(uri.dropFirst("file://".count)))
     }
 
-    private var lastSpinnerTick: TimeInterval = 0
-
-    private func tickSpinners() {
-        let now = Date().timeIntervalSince1970
-        guard now - lastSpinnerTick >= 0.1 else { return }
-        var anyDirty = false
-        // One loop for every window with something to wait for
-        // (SpinnerWindow): a window to tick connects by conforming,
-        // not by growing a branch here. Some ticks animate a spinner;
-        // others (the panel's refresh) only keep the idle loop alive
-        // so the anyDirty block below can consume landed results
-        // without a keypress.
-        for window in spaces.current.windows.values {
-            if let spinner = window as? SpinnerWindow, spinner.spinnerActive {
-                spinner.tickSpinner()
-                anyDirty = true
-            }
-        }
-        if anyDirty {
-            lastSpinnerTick = now
-            // Consume landed background results before rendering —
-            // without this, results surface only on the next keypress
-            // (pollWindows runs in the key branch), and an idle-opened
-            // panel/branches list would sit blank until the user
-            // types. Polls are cheap mailbox checks when nothing
-            // landed.
-            spaces.current.pollWindows()
-            spaces.current.update()
-            render()
-        }
+    /// What the editor needs a child for before its first frame: the
+    /// explorer's root listing. The file opened from the command line
+    /// reaches its server through the active-file funnel, like every
+    /// other file.
+    private func boot() async {
+        await fileExplorer.loadDirectory(lspRootPath)
     }
 
-    /// Discovers every configured server's executable at launch (the
-    /// table's fixed paths, then `which`) but starts NOTHING — servers
-    /// start lazily, at the first open of their language's file
-    /// (lspClient(for:) — the VSCode/nvim model): RAM only for
-    /// languages actually in use. This file knows the PROCEDURE, not
-    /// the languages: everything per-language lives in the single
-    /// SwimCore table (LSPServers, tested).
-    private func setupLSP(rootPath: String) {
-        lspRootPath = rootPath
-        for spec in LSPServers.all {
-            if let path = findExecutable(paths: spec.paths, command: spec.command) {
-                lspExecutables[spec.key] = path
-            }
-        }
-
-        if let filePath = editor.filePath {
-            notifyLSPFileOpen(filePath)
-        }
-    }
-
-    /// The client for a server key, starting it on first use: the
+    /// The client for a server key, found and started on first use: the
     /// didOpen that triggered the start rides LSPClient's own
     /// pre-initialize queue (pendingDidOpens), so the call site needs
-    /// no readiness dance. nil — no executable was found at launch, so
-    /// "No LSP server for this file type" stays accurate. A server
-    /// stays up once started (its reaping path is unchanged).
+    /// no readiness dance. nil — the server is not installed, so
+    /// "No LSP server for this file type" stays accurate. Discovery is
+    /// the table's own in-process lookup (fixed paths, then PATH) and
+    /// costs no child, so it needs no pass of its own: nothing is looked
+    /// for before a file of that language is opened. A server stays up
+    /// once started (its reaping path is unchanged).
     private func lspClient(for key: String) -> LSPClient? {
         if let client = lspClients[key] { return client }
-        guard let path = lspExecutables[key],
-              let spec = LSPServers.spec(forKey: key) else { return nil }
+        guard let spec = LSPServers.spec(forKey: key),
+              let path = LSPServers.executable(
+                for: spec,
+                // The home comes from the UserHome seam (the AppLocale-doctrine
+                // binding set at bootstrap — an elevated run resolves the
+                // INVOKING user's binaries, not /root; LSPServers deliberately
+                // carries no home of its own).
+                home: UserHome.path,
+                searchPath: ProcessInfo.processInfo.environment["PATH"] ?? "",
+                isExecutable: LSPServers.isExecutableFile(atPath:))
+        else { return nil }
         let client = LSPClient()
+        client.delegate = self
         client.start(
             executable: path,
             arguments: spec.arguments,
@@ -649,25 +603,6 @@ class Application: WindowDelegate {
         LSPServerSetup.postStart(serverKey: key, client: client, rootPath: lspRootPath)
         lspClients[key] = client
         return client
-    }
-
-    private func isDirectory(_ path: String) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-    }
-
-    /// Discovery shared by every server row: candidate absolute paths
-    /// first, then the `which` fallback (its result can be a symlink or
-    /// live outside the fixed list — start() re-checks executability).
-    private func findExecutable(paths: [String], command: String) -> String? {
-        for path in paths {
-            if FileManager.default.fileExists(atPath: path) {
-                return path
-            }
-        }
-        let which = Shell.run(executable: "/usr/bin/which", args: [command]).stdout
-        let result = which.trimmingCharacters(in: .whitespacesAndNewlines)
-        return result.isEmpty ? nil : result
     }
 
     /// Which language server owns this file — the executable-target
@@ -683,14 +618,23 @@ class Application: WindowDelegate {
               let text = editor.buffer,
               text.totalLength < 5_000_000 else { return }
         editor.tabs.active.lspOpened = true
-        let normalized = BufferManager.normalize(path)
+        let normalized = PathResolver.normalize(path)
         let uri = fileURI(normalized)
         let langId = LSPServers.languageId(forPath: normalized)
         client.openDocument(uri: uri, languageId: langId, text: text.getAllText())
     }
 
     private func handleGlobalKey(_ key: Key) {
+        // Any key is a boundary: it clears the transient errors below, and
+        // it abandons the `gd` question asked before it — the two rules
+        // share one event, the first statement of the one key funnel.
+        pendingDefinition = nil
+        // Both editors share the one transient-error rule — any key
+        // clears them; the commit editor's errors reach the status bar
+        // (updateStatusBar reads the focused editor's), not only the
+        // main editor's.
         if editor.lastError != nil { editor.lastError = nil }
+        if commitWindow.lastError != nil { commitWindow.lastError = nil }
         // The window that owns the command line consumes every key while
         // it is being typed (focus cannot change mid-command).
         if let owner = commandModeWindow {
@@ -734,6 +678,16 @@ class Application: WindowDelegate {
             return
         }
 
+        let focused = spaces.current.focused ?? editor
+        // A window whose action is still running takes no keys: what a key
+        // would act on is being changed right now. The key is dropped, not
+        // kept: the window shows that it is busy, and the next press finds
+        // it free — on the list the action left.
+        if focused.isActing {
+            if focused !== editor { editor.interruptPending() }
+            return
+        }
+
         if case .char(":") = key, canOpenCommandLine() {
             // The editor's enterCommandMode resets pending itself —
             // the command line is opened from here too, bypassing handleKey
@@ -741,7 +695,6 @@ class Application: WindowDelegate {
             return
         }
 
-        let focused = spaces.current.focused ?? editor
         // The key goes to another window — the editor never saw it, its
         // sequence must die (`d Tab … d` does not produce dd)
         if focused !== editor { editor.interruptPending() }
@@ -947,11 +900,11 @@ class Application: WindowDelegate {
     }
 
     /// Ctrl+Y — the current branch name to the clipboard (OSC52), from
-    /// any window. Same guards as the git panel's old `Y`: an empty
-    /// name or "not a git repo" means there is nothing to copy.
+    /// any window: the manager's, as of its last status landing. No
+    /// branch (no repository, a branch without commits) — there is
+    /// nothing to copy.
     private func copyCurrentBranchToClipboard() {
-        let branch = gitPanel.currentBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !branch.isEmpty, branch != "not a git repo" else { return }
+        guard let branch = git.branch else { return }
         Terminal.shared.osc52Copy(branch)
     }
 
@@ -960,17 +913,14 @@ class Application: WindowDelegate {
     /// convention), not just the subject line. The branch copy's
     /// silence: outside a repository or on an unborn HEAD there is
     /// nothing to copy (git refuses `show HEAD`, the guard eats it).
-    /// `show -s` is a one-commit read — milliseconds, the sync call
-    /// precedent is the merge-conflict probe.
+    /// `show -s` is a one-commit read. A global key belongs to no window,
+    /// so there is no action to hold: the copy lands when git answers —
+    /// nothing moves under the user's hands, the clipboard just fills.
     private func copyLastCommitMessageToClipboard() {
-        let dir = gitPanel.workingDirectory.isEmpty
-            ? FileManager.default.currentDirectoryPath
-            : gitPanel.workingDirectory
-        let result = Shell.git(["show", "-s", "--format=%B", "HEAD"], workDir: dir)
-        guard result.exitCode == 0 else { return }
-        let message = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty else { return }
-        Terminal.shared.osc52Copy(message)
+        Task { @MainActor in
+            guard let message = await git.commitMessage(), !message.isEmpty else { return }
+            Terminal.shared.osc52Copy(message)
+        }
     }
 
     private func toggleFileExplorer() {
@@ -1006,11 +956,11 @@ class Application: WindowDelegate {
             // fetch would visibly shove around (files inserting above
             // the old commits section).
             gitPanel.prepareOpen()
-            gitPanel.refresh()
-            // Opening the panel signals interest in git state — the
-            // decorations (gutter lines, explorer marks) may be stale
-            // after changes made outside swim.
-            fetchGitStats()
+            // Opening the panel signals interest in git state — the list
+            // and the decorations (gutter lines, explorer marks) may be
+            // stale after changes made outside swim. One request: the
+            // list lands first, the decorations ride on it.
+            git.refresh(inspecting: editor.filePath)
             focus(gitPanel)
         } else {
             popWindow(gitPanel)
@@ -1036,9 +986,7 @@ class Application: WindowDelegate {
     private func openGitBranches() {
         if maximized != nil { restoreMaximized() }
         if spaces.current.id != "editor" { switchToSpace("editor") }
-        gitBranches.prepare(workingDirectory: gitPanel.workingDirectory.isEmpty
-            ? FileManager.default.currentDirectoryPath
-            : gitPanel.workingDirectory)
+        gitBranches.prepare()
         gitBranches.visible = true
         focus(gitBranches)
         relayout()
@@ -1065,13 +1013,16 @@ class Application: WindowDelegate {
     /// Opens the git log window (`Ctrl+U`, and `:log` — the command is
     /// open-only like `:terminal`, it never closes what it names).
     /// Fresh session every open — a commit may have landed since the
-    /// last visit.
+    /// last visit, and so may a branch switch made outside swim.
     private func openGitLog() {
         if maximized != nil { restoreMaximized() }
         if spaces.current.id != "editor" { switchToSpace("editor") }
-        gitLog.prepare(workingDirectory: gitPanel.workingDirectory.isEmpty
-            ? FileManager.default.currentDirectoryPath
-            : gitPanel.workingDirectory)
+        gitLog.prepare()
+        // Opening a git surface signals interest in the repository's
+        // state — the panel's rule. The plate names the manager's
+        // branch: a switch made outside swim must not leave it behind
+        // the listing the window has just asked for itself.
+        git.refresh(inspecting: editor.filePath)
         gitLog.visible = true
         focus(gitLog)
         relayout()
@@ -1112,9 +1063,7 @@ class Application: WindowDelegate {
         } else if restoredMaximize {
             relayout()
         }
-        let cwd = gitPanel.workingDirectory.isEmpty
-            ? FileManager.default.currentDirectoryPath
-            : gitPanel.workingDirectory
+        let cwd = startDirectory
         searchResults.reopen(workingDirectory: cwd,
                              prefillQuery: advanced
                                 ? nil
@@ -1134,9 +1083,7 @@ class Application: WindowDelegate {
     private func openTerminal() {
         if maximized != nil { restoreMaximized() }
         if spaces.current.id != "editor" { switchToSpace("editor") }
-        let cwd = gitPanel.workingDirectory.isEmpty
-            ? FileManager.default.currentDirectoryPath
-            : gitPanel.workingDirectory
+        let cwd = startDirectory
         terminalWindow.prepare(workingDirectory: cwd)
         terminalWindow.visible = true
         focus(terminalWindow)
@@ -1244,14 +1191,13 @@ class Application: WindowDelegate {
     /// The full terminal-size reaction: the screen SHAPE changed, so the
     /// renderer must forget its previous frame, and the repaint cannot
     /// wait for the input branch's tail — a resize arrives with no key
-    /// behind it. Serves the run loop's resize branch and the first
-    /// frame. Content-only refreshes (pollGitStats/pollLSP) deliberately
-    /// do not use it: they change no geometry and diff-paint cheaply.
+    /// behind it. Serves the resize event and the first
+    /// frame. Content-only refreshes deliberately do not use it: they
+    /// change no geometry and diff-paint cheaply.
     private func relayoutAndRepaint() {
         renderer.needsFullRedraw = true
         relayout()
-        spaces.current.update()
-        render()
+        repaint()
     }
 
     private func recalculateLayout() {
@@ -1311,10 +1257,13 @@ class Application: WindowDelegate {
         recalculateLayout()
     }
 
-    /// The window currently owning the command line. Only the focused
-    /// window can enter command mode and focus cannot change while the
-    /// command is being typed, so at most one visible window is in
-    /// command mode.
+    /// The window currently owning the command line. Key-driven entry
+    /// keeps it single: only the focused window can enter command mode,
+    /// and focus cannot change while the command is being typed. One
+    /// pre-existing exception: a background git command's credential
+    /// prompt (CommandWindow.promptArrived) may arrive while another
+    /// window owns the line —
+    /// the pick below is then unordered (`Space.windows` is a dictionary).
     private var commandModeWindow: Window? {
         spaces.current.visibleWindows.first { $0.mode == .command }
     }
@@ -1370,8 +1319,8 @@ class Application: WindowDelegate {
 
     private func render() {
         // Content renders are suppressed while the too-small overlay
-        // owns the screen: pollers and key handlers all funnel here,
-        // and none of them may paint a degenerate frame over it.
+        // owns the screen: every event's repaint funnels here, and
+        // none of them may paint a degenerate frame over it.
         guard !terminalTooSmall else { return }
         // Each visible window may own a typing surface (editor insert
         // caret, status-bar command caret) and provides the terminal
@@ -1407,7 +1356,14 @@ class Application: WindowDelegate {
         } else {
             statusBar.fileType = ""
         }
-        statusBar.errorMessage = editor.lastError
+        // The CURRENT space's focus decides which editor's error shows:
+        // a window's `focused` flag can outlive its space (Spaces never
+        // refreshes the outgoing one), so the flag alone would let a
+        // stale commit focus shadow the app slot from another space.
+        statusBar.errorMessage = StatusBarWindow.routedError(
+            commitFocused: focused === commitWindow,
+            commitError: commitWindow.lastError,
+            appError: editor.lastError)
         tabBar.dirty = true
         statusBar.dirty = true
     }
@@ -1487,17 +1443,31 @@ class Application: WindowDelegate {
     }
 
     func openFileAtLine(_ path: String, line: Int) {
-        // The gb snapshot FIRST — it captures the editor's position as
-        // it is BEFORE the jump (search-result jumps record like gd,
-        // :N and counted Ngg/NG do; the stack lives in the window).
-        editor.recordJumpPosition()
+        // A recording jump (EditorWindow.recordingJump): the gb snapshot
+        // is captured before anything moves and kept only if the jump
+        // happened (search-result jumps record like gd, :N and counted
+        // Ngg/NG do; the stack lives in the window).
+        //
         // Switch first: openFileInEditor focuses the editor, and focus must
         // land in the editor space — focusing while the search space is
         // current would leave the editor space's stale focus (explorer).
+        let cameFromSearch = spaces.current.id == "search"
         if spaces.current.id != "editor" {
             switchToSpace("editor")
         }
-        openFileInEditor(path)
+        // A refused path (a stale result that became a directory on
+        // disk) lands on the status bar — no cursor move for a jump
+        // that did not happen, no return point (the recording jump
+        // pushed nothing), and the user back in the search space the
+        // jump was made from, rather than dumped into an unchanged
+        // editor. The round trip restores every OBSERVABLE part of the
+        // previous state: the refusal returns before any focus or
+        // visibility changes (openFileInEditor), and a space's focus
+        // derives from its own `focused`, which no switch touches.
+        guard editor.recordingJump({ openFileInEditor(path) }) else {
+            if cameFromSearch { switchToSpace("search") }
+            return
+        }
         // Show where we are. When the file changed, activeFileChanged
         // already revealed it; this call covers the same-file case (the
         // result lands in the already-active tab — no tab switch, no
@@ -1511,15 +1481,28 @@ class Application: WindowDelegate {
         updateStatusBar()
     }
 
-    private func openFileInEditor(_ path: String) {
+    /// Opens (or switches to) the file's tab and raises the editor.
+    /// Returns false when the path was refused — a directory: the error
+    /// is on the status bar, and THIS function changed nothing else (no
+    /// reveal, no focus; a caller that switched spaces first decides
+    /// for itself whether to switch back).
+    @discardableResult
+    private func openFileInEditor(_ path: String) -> Bool {
+        // Open BEFORE revealing the editor: a refused path (a tree or
+        // search entry that became a directory on disk) must not reveal
+        // the editor for nothing — the status bar carries the error.
+        // The LSP didOpen rides activateCurrentTab's
+        // activeFileChanged funnel (idempotent per buffer).
+        guard editor.openFile(path) else {
+            updateStatusBar()
+            return false
+        }
         ensureEditorVisible()
-        // The LSP didOpen rides activateCurrentTab's activeFileChanged
-        // funnel (idempotent per buffer) — no isNew special case here.
-        _ = editor.openFile(path)
         editor.dirty = true
         updateStatusBar()
         // Opening a file raises the editor to the top of the stack.
         focus(editor)
+        return true
     }
 
     func fileSaved() {
@@ -1528,7 +1511,13 @@ class Application: WindowDelegate {
         // window — nothing runs unless the space is open and the file
         // is in the tree).
         if let path = editor.filePath { searchResults.refreshFileIfInSession(path) }
-        fetchGitStats()
+        // A save changes the worktree: the panel's open list follows it
+        // now, not only the marks and the gutter.
+        git.refresh(inspecting: editor.filePath)
+        // A file the save created is new to the explorer's listing too.
+        if let path = editor.filePath {
+            Task { await fileExplorer.fileSaved(at: path) }
+        }
     }
 
     func activeFileChanged() {
@@ -1539,7 +1528,10 @@ class Application: WindowDelegate {
         // `:e`-opened file; it also closes the older gap where `:e`
         // files never received didOpen at all (no semantic tokens).
         if let path = editor.filePath { notifyLSPFileOpen(path) }
-        fetchGitStats()
+        // The file changed, the repository did not: the decorations of
+        // the new file alone — the panel keeps its list and its open
+        // diff (an inspection does not tell it).
+        git.inspect(editor.filePath)
         // A tab switch (gt/gT, Ctrl+H/L), a close, `:e` — the active
         // file changed, keep the open explorer tree pointing at it.
         revealActiveFileInExplorer()
@@ -1554,18 +1546,24 @@ class Application: WindowDelegate {
     /// explorer is never touched: its tree stays frozen and no reveal
     /// work (flatten, lazy ancestor loads) happens while it cannot be
     /// seen — toggleFileExplorer re-syncs on reopen. A [No Name] tab
-    /// has no path, nothing to reveal.
+    /// has no path, nothing to reveal. The reveal lands on its own: a
+    /// never-loaded ancestor costs a git call.
     private func revealActiveFileInExplorer() {
-        guard fileExplorer.visible, let path = editor.filePath else { return }
-        fileExplorer.reveal(path: path)
+        Task { await revealActiveFileInExplorerNow() }
     }
 
-    /// A stage/unstage/discard from the git panel or a create/delete/
-    /// rename in the explorer changed the worktree — refetch the
-    /// git-driven decorations (status bar stats, editor gutter lines,
-    /// explorer name marks).
+    private func revealActiveFileInExplorerNow() async {
+        guard fileExplorer.visible, let path = editor.filePath else { return }
+        await fileExplorer.reveal(path: path)
+    }
+
+    /// A create/delete/rename/copy in the explorer changed the worktree
+    /// — the repository is read again: the panel's list, the status
+    /// bar, the editor gutter lines and the explorer name marks all
+    /// follow that landing. (The panel's own actions refresh through
+    /// the manager directly and no longer come here.)
     func gitWorktreeChanged() {
-        fetchGitStats()
+        git.refresh(inspecting: editor.filePath)
     }
 
     func requestClose(_ window: Window) {
@@ -1577,20 +1575,22 @@ class Application: WindowDelegate {
         // The command window shares the commit editor's layout slot —
         // never show both at once (they would overdraw each other).
         if commitWindow.visible { popWindow(commitWindow) }
-        command.workingDirectory = gitPanel.workingDirectory
+        command.workingDirectory = startDirectory
         command.runCommand(label, args: args, then: followUp)
         focus(command)
         relayout()
     }
 
     /// Any finished git command (pull, push, commit) may have changed the
-    /// repository — refresh the panel so the status list stays truthful,
-    /// refetch the git-driven decorations (a commit clears the staged
-    /// marks/lines), and sweep clean tabs: a pull merge may have
-    /// rewritten their files.
+    /// repository — the sweep and ONE reading of it keep the status list,
+    /// the branch and the decorations truthful (a commit clears the
+    /// staged marks/lines); and clean tabs are swept: a pull merge may
+    /// have rewritten their files.
     func gitCommandFinished(_ label: String) {
-        fetchGitStats()
-        gitPanel.refresh()
+        // The sweep first, the reading after it: one reading, and of
+        // the world the sweep left — a merge during pull may have
+        // rewritten open files (the shell-return lane of ADR 0001).
+        sweepExternalChanges(reads: true)
         // A command run while the picker stayed open (git panel focused
         // through Tab) may have moved branches — keep the list truthful.
         if gitBranches.visible { gitBranches.refresh() }
@@ -1598,35 +1598,33 @@ class Application: WindowDelegate {
         // push/switch changed it. The selection follows its commit by
         // hash where the commit still exists.
         if gitLog.visible { gitLog.refresh() }
-        // Shell-return lane of the external-change doctrine (ADR 0001):
-        // a merge during pull may have rewritten open files.
-        checkTimestamps()
     }
 
     /// Any finished terminal command may have changed the open file,
-    /// renamed something or switched the git branch — resync the status
-    /// bar stats (branch/diff, fetched in the background) and the git
-    /// panel, the same contract as git commands run through CommandWindow;
-    /// the sweep picks up files the command rewrote (e.g. git checkout
-    /// typed into the terminal).
+    /// renamed something or switched the git branch — the sweep and ONE
+    /// reading of the repository resync the branch, the panel's list
+    /// and the decorations, the same contract as git commands run
+    /// through CommandWindow.
     func terminalCommandFinished() {
-        fetchGitStats()
-        gitPanel.refresh()
-        // A `git commit`/`pull` typed into the terminal rewrites
-        // history — the log window refreshes with the same contract
-        // as git commands run through the command window.
-        if gitLog.visible { gitLog.refresh() }
         // Every finished command is vim's `:!cmd` moment: the external
         // world may have rewritten files (a formatter, sed, a checkout)
         // — commands complete asynchronously, possibly while the user
         // already sits in the editor, so this lane cannot be dropped in
-        // favor of the focus triggers (ADR 0001).
-        checkTimestamps()
+        // favor of the focus triggers (ADR 0001). The sweep first, the
+        // reading after it: one reading, and of the world the sweep left.
+        sweepExternalChanges(reads: true)
+        // A `git commit`/`pull` typed into the terminal rewrites
+        // history — the log window refreshes with the same contract
+        // as git commands run through the command window.
+        if gitLog.visible { gitLog.refresh() }
     }
 
     /// A git-panel discard rewrote a working-tree file: reload any clean
     /// editor tab for it (modified buffers keep the user's unsaved
-    /// edits), then resync stats and LSP with the new content.
+    /// edits) and hand the LSP server the new content. The repository
+    /// is not read for it here: the panel's action ends on the fresh
+    /// status list (`refreshed()`), and that one reading carries the
+    /// reloaded tab's gutter and the marks.
     func fileChangedOnDisk(_ path: String) {
         // Before the tab guard: the file changed on disk regardless of
         // whether a tab holds it — the search session's freshness
@@ -1637,27 +1635,32 @@ class Application: WindowDelegate {
     }
 
     /// The [R]eload answer of the changed-on-disk confirm prompt: the
-    /// user deliberately discards the active tab's edits. A file gone
-    /// from disk cannot be reloaded — the edits stay and the user hears
-    /// why (vim's E211).
+    /// user deliberately discards the active tab's edits. A file that
+    /// cannot be read back — gone from disk, or still there and
+    /// unreadable — is not reloaded: the edits stay and the user hears
+    /// which of the two it was (vim's E211 for a gone file).
     func reloadActiveBufferDiscardingEdits() {
         guard let path = editor.filePath else { return }
         guard let fresh = editor.tabs.reloadDiscardingEdits(path: path) else {
-            reportError("File no longer exists on disk — edits kept")
+            reportError(BufferManager.reloadFailureMessage(for: path))
             return
         }
         applyBufferReload(fresh)
+        git.refresh(inspecting: editor.filePath)      // this trigger's one reading
     }
 
-    /// Common post-reload resync for a swapped-in fresh buffer: repaint,
-    /// refresh stats, and hand the LSP server the full new content (a
-    /// contentChange without a range replaces the whole document).
+    /// Common post-reload resync for a swapped-in fresh buffer: repaint
+    /// and hand the LSP server the full new content (a contentChange
+    /// without a range replaces the whole document). The repository's
+    /// reading is not asked here — once per trigger, by whoever caused
+    /// the reload (`sweepExternalChanges`, or the action the reload is
+    /// part of): a second request on top of one already made only
+    /// supersedes it, and the superseded reading runs for nothing.
     private func applyBufferReload(_ fresh: EditorBuffer) {
         editor.bufferReloaded(fresh)
         editor.dirty = true
         tabBar.dirty = true
         updateStatusBar()
-        fetchGitStats()
         guard let path = fresh.filePath,
               let key = lspClientKey(for: path),
               let client = lspClients[key], client.isReady else { return }
@@ -1665,26 +1668,26 @@ class Application: WindowDelegate {
                               text: fresh.buffer.getAllText())
     }
 
-    /// The one external-change sweep — vim's `check_timestamps` (ADR
-    /// 0001). Reload every clean tab whose file changed on disk
-    /// (mtime+size fingerprint; the content comparison in reload
-    /// arbitrates false positives) and resync what feeds off the fresh
-    /// content (dirty flags, status bar, git stats, LSP). Triggers: OS
-    /// focus gained (terminal focus reporting), internal focus arriving
-    /// at the editor window, and command completion
-    /// (gitCommandFinished / terminalCommandFinished — vim's `:!cmd`
-    /// moment). The ACTIVE tab is skipped while the editor holds an
+    /// The external-change sweep's half in the open tabs — vim's
+    /// `check_timestamps` (ADR 0001). Reload every clean tab whose file
+    /// changed on disk (mtime+size fingerprint; the content comparison
+    /// in reload arbitrates false positives) and resync each one (dirty
+    /// flags, status bar, LSP). Returns what it reloaded — the reading
+    /// of the repository that follows is asked ONCE for all of them, by
+    /// the sweep (`sweepExternalChanges`). Triggers: OS focus gained
+    /// (terminal focus reporting), internal focus arriving at the
+    /// editor window, and command completion (gitCommandFinished /
+    /// terminalCommandFinished — vim's `:!cmd` moment). The ACTIVE tab
+    /// is skipped while the editor holds an
     /// interactive session (`:s//c` confirm, changed-on-disk write
     /// confirm): their pending byte offsets and w/r/q/a semantics live
     /// against the exact instance — a swap underneath would corrupt
     /// them. Non-active tabs reload freely; the skipped tab is caught by
     /// the next trigger once the session ends.
     ///
-    /// Deliberately does NOT paint: the command lanes reach this from
-    /// `Window.poll()`, which also runs inside `Space.update()` — an
-    /// update()/render() call here would reenter that loop mid-iteration
-    /// (the iteration tail paints anyway). Only the arrival lane's
-    /// caller paints — it has no tail behind it (no key is coming).
+    /// Deliberately does NOT paint: its callers end with a repaint (the
+    /// key's tail, `requestRender()`), and a sweep must never paint from
+    /// inside a handler — only after it.
     @discardableResult
     private func checkTimestamps() -> [EditorBuffer] {
         let reloaded = editor.tabs.reloadChangedOnDisk(
@@ -1697,13 +1700,16 @@ class Application: WindowDelegate {
 
     /// The commit editor's plate — an amend session names its target
     /// (`Amend @ <hash> branch`), so the rewrite is visible while
-    /// typing; a plain commit keeps the classic `Commit @ branch`.
+    /// typing; a plain commit keeps the classic `Commit @ branch`. The
+    /// branch is the manager's, and where there is none to name (a
+    /// branch without commits, no repository) there is no "@" either —
+    /// the panel's and the log's rule for all three.
     private var commitPlateTitle: String {
         if commitIsAmend {
             let target = commitAmendTarget.isEmpty ? "" : commitAmendTarget + " "
-            return " Amend @ \(target)\(gitPanel.currentBranch) "
+            return " Amend @ \(target)\(git.branch ?? "") "
         }
-        return " Commit @ \(gitPanel.currentBranch) "
+        return " Commit\(git.branchSuffix) "
     }
 
     func requestCommitMessage(prefill: String, amend: Bool, amendTarget: String) {
@@ -1764,7 +1770,15 @@ class Application: WindowDelegate {
     }
 
     func requestRender() {
+        guard booted else { return }
+        sweepWorldIfRequested()
         recalculateLayout()
+        repaint()
+    }
+
+    /// Every visible window of the current space redrawn, and the frame
+    /// out — what every event ends with.
+    private func repaint() {
         spaces.current.update()
         render()
     }
@@ -1792,10 +1806,9 @@ class Application: WindowDelegate {
             if !client.isAlive {
                 // Reap before dropping the reference: a rejected-handshake
                 // server (or one that crashed after EOF) may still be a
-                // running process with open pipes. stop() cancels the read
-                // source and SIGTERMs it; without it cleanup rides on Pipe/
-                // Process deallocation side effects (stdin EOF closing the
-                // server) — works, but implicit and version-dependent.
+                // running process. stop() ends the transport, and the
+                // library stops the process; without it the server would
+                // outlive its client for as long as the process lives.
                 client.stop()
                 lspClients.removeValue(forKey: key)
                 // THEIR documents' didOpen state dies with the client:
@@ -1819,6 +1832,6 @@ class Application: WindowDelegate {
         client.changeDocument(uri: fileURI(path), changes: changes)
         // Positions in the cached semantic tokens are now stale — schedule a
         // debounced semanticTokens/full re-request for this document.
-        pendingTokenRefresh = (path: path, earliest: Date().timeIntervalSince1970 + 0.3)
+        scheduleTokenRefresh(path: path, key: key)
     }
 }

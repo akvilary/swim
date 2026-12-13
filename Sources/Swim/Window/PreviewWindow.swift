@@ -1,6 +1,7 @@
 import Foundation
 import SwimCore
 
+@MainActor
 class PreviewWindow: Window {
     /// The content store AND the highlighting engine in one: a
     /// Highlight.Session over the file's immutable snapshot (read
@@ -12,11 +13,13 @@ class PreviewWindow: Window {
     private var filePath: String?
     private var highlightLine: Int = -1
     private var scrollY: Int = 0
-    /// The snapshot's freshness fingerprint (size+mtime at read
-    /// time): a same-looking stat keeps the session (cursor movement
-    /// never re-reads), a change re-reads, an unstattable file drops
-    /// the session — the preview shows current disk, per file.
-    private var sessionStat: (size: Int, mtime: Date)?
+    /// The snapshot's freshness fingerprint at read time: a
+    /// same-looking stat keeps the session (cursor movement never
+    /// re-reads), a change re-reads, an unstattable file drops the
+    /// session — the preview shows current disk, per file. ONE
+    /// stamping implementation (FileStamp.of — resolved path, the
+    /// same inode the content read follows).
+    private var sessionStat: FileStamp?
 
     /// The preview's color policy — a DIM overview with the lexical
     /// types colored: keywords, strings, numbers, comments (markdown's
@@ -62,25 +65,21 @@ class PreviewWindow: Window {
     private func loadSession() {
         sessionStat = nil
         guard let path = filePath,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+              let data = FileReader.data(at: path),
               let content = String(data: data, encoding: .utf8) else {
             session = nil
             return
         }
         session = Highlight.Session(text: content, fileExt: (path as NSString).pathExtension)
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        sessionStat = ((attrs?[.size] as? NSNumber)?.intValue ?? data.count,
-                       (attrs?[.modificationDate] as? Date) ?? Date())
+        sessionStat = FileStamp.of(path)
     }
 
     /// Size+mtime vs the recorded fingerprint; unstattable = changed
-    /// (a deleted file's ghost must not linger).
+    /// (a deleted file's ghost must not linger) — the shared
+    /// `FileStamp.changed` policy.
     private func sessionChanged(_ path: String) -> Bool {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        guard let size = (attrs?[.size] as? NSNumber)?.intValue,
-              let mtime = attrs?[.modificationDate] as? Date,
-              let stat = sessionStat else { return true }
-        return size != stat.size || mtime != stat.mtime
+        guard let stat = sessionStat else { return true }
+        return FileStamp.changed(onDisk: path, since: stat)
     }
 
     func resetPreview() {

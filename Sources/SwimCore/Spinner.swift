@@ -30,8 +30,9 @@ public struct Spinner: Equatable, Sendable {
     /// The glyph for the current frame.
     public var glyph: Character { Self.frames[frame] }
 
-    /// One ~100ms tick (the SpinnerWindow cadence): advance and
-    /// wrap. Mutating — each window's spinner is its own value.
+    /// One ~100ms tick (the cadence of `SpinnerWait`, which drives
+    /// it): advance and wrap. Mutating — each wait's spinner is its
+    /// own value.
     public mutating func tick() {
         frame = (frame + 1) % Self.frames.count
     }

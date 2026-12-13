@@ -70,6 +70,7 @@ private struct BranchFetch {
 /// remote leg runs only after the local one succeeded) — the picker
 /// stays open, the finishing command refreshes the list; an Esc in
 /// menu mode closes the window.
+@MainActor
 class GitBranchesWindow: Window {
     override var availableModes: [WindowMode] { [.insert, .menu, .command] }
 
@@ -95,12 +96,17 @@ class GitBranchesWindow: Window {
     /// The loaded `branches` exhausted git's matches for the current
     /// query — no page can add anything.
     private var isComplete = false
-    private(set) var isRefreshing = false
+    /// The listing's fetch in flight — an animated wait.
+    private let refreshWait = SpinnerWait()
+    var isRefreshing: Bool { refreshWait.isActive }
     /// The last refresh failed (not a repository) — the list area says
     /// so instead of the misleading "no branches".
     private var loadFailed = false
     private let gitTask = BackgroundTask<BranchFetch?>()
-    private var spinner = Spinner()
+
+    /// The door to git: the listing, the name check and the remote
+    /// lookup all go through it.
+    var git: GitManager?
 
     private var filterBuffer: String = ""
     private var filterCursorPos: Int = 0
@@ -125,18 +131,11 @@ class GitBranchesWindow: Window {
         }
     }
 
-    var workingDirectory: String = "" {
-        // Assigned only by prepare (a fresh open): the reload must
-        // not follow the previous visit's rows — the typing phase
-        // starts parked on the top of the plain page.
-        didSet { refresh(keepingSelection: false) }
-    }
-
     /// Fresh open state: empty filter, first page only, the index
     /// parked on the first row, list reloaded — a branch may have
     /// moved since the last visit. `Ctrl+B` lands in MENU mode (the
     /// list itself, cursor on the newest branch).
-    func prepare(workingDirectory: String) {
+    func prepare() {
         filterBuffer = ""
         filterCursorPos = 0
         namePhase = nil
@@ -147,24 +146,25 @@ class GitBranchesWindow: Window {
         listLimit = Self.pageSize
         isComplete = false
         mode = .menu
-        self.workingDirectory = workingDirectory
         dirty = true
+        // The reload must not follow the previous visit's rows — the
+        // typing phase starts parked on the top of the plain page.
+        refresh(keepingSelection: false)
     }
 
     func refresh(keepingSelection: Bool = true) {
-        guard !workingDirectory.isEmpty else { return }
-        isRefreshing = true
+        guard let git else { return }
+        refreshWait.begin(shownBy: self)
         // A new fetch invalidates the previous failure — the window
         // shows the loading state, not a stale "not a repository".
         loadFailed = false
         dirty = true
-        let workDir = workingDirectory
         let limit = listLimit
         // Captured at request time: a queued closure must carry the
         // query it was started for, immune to later keystrokes.
         let patterns = BranchList.matchPatterns(for: filterBuffer)
         let keep = keepingSelection
-        gitTask.start {
+        gitTask.start({
             var args = [
                 "for-each-ref",
                 "--ignore-case",
@@ -176,7 +176,7 @@ class GitBranchesWindow: Window {
             // remotes too (a fetched branch without a local
             // counterpart is exactly what a search is for).
             args += patterns
-            let result = Shell.git(args, workDir: workDir)
+            let result = await git.run(args)
             // A non-zero exit (not a repository) is a result too — nil
             // keeps it apart from the legitimate empty listing.
             guard result.exitCode == 0 else { return nil }
@@ -188,7 +188,7 @@ class GitBranchesWindow: Window {
             // early.
             let rawLines = result.stdout.split(separator: "\n", omittingEmptySubsequences: true).count
             return BranchFetch(entries: entries, complete: rawLines < limit, keepsSelection: keep)
-        }
+        }, delivering: refreshLanded)
     }
 
     /// True while the listing may have entries past the loaded page —
@@ -261,7 +261,7 @@ class GitBranchesWindow: Window {
         if isRefreshing, branches.isEmpty {
             // Nothing on screen yet — say so in the plate, spinner in
             // the list area below.
-            headerPlate = HeaderPlate(text: " \(spinner.glyph) \(plateTitle) ", fg: Theme.blue)
+            headerPlate = HeaderPlate(text: " \(refreshWait.glyph) \(plateTitle) ", fg: Theme.blue)
             drawPlate()
             return
         }
@@ -280,7 +280,7 @@ class GitBranchesWindow: Window {
             if isRefreshing {
                 // First load (or a query whose previous page was empty):
                 // spinner in the list area, the top row stays honest.
-                drawCenteredMessage("\(spinner.glyph) Loading branches...", fg: Theme.blue)
+                drawCenteredMessage("\(refreshWait.glyph) Loading branches...", fg: Theme.blue)
                 return
             }
             let query = filterBuffer.trimmingCharacters(in: .whitespaces)
@@ -362,9 +362,9 @@ class GitBranchesWindow: Window {
         case .char("m"):
             beginNameInput(.mergeBranch)
         case .char("d"):
-            deleteSelected(alsoRemote: false)
+            act { await self.deleteSelected(alsoRemote: false) }
         case .char("D"):
-            deleteSelected(alsoRemote: true)
+            act { await self.deleteSelected(alsoRemote: true) }
         case .escape:
             return false
         default:
@@ -460,7 +460,7 @@ class GitBranchesWindow: Window {
         switch key {
         case .enter:
             switch namePhase {
-            case .createBranch: createSelected()
+            case .createBranch: act { await self.createSelected() }
             case .mergeBranch: mergeSelected()
             case nil: break
             }
@@ -522,22 +522,22 @@ class GitBranchesWindow: Window {
     /// sequence-shaped half of the rulebook — `a..b`, `@{`, a
     /// `.lock` tail — exactly the half a per-character gate cannot
     /// see; the two layers compose, they do not overlap.
-    private func createSelected() {
+    private func createSelected() async {
         let name = nameBuffer.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else {
             delegate?.reportError("Branch name is empty")
             return
         }
-        let check = Shell.git(["check-ref-format", "--branch", name], workDir: workingDirectory)
+        let shown = visible
+        guard let git else { return }
+        let check = await git.run(["check-ref-format", "--branch", name])
         guard check.exitCode == 0 else {
-            var detail = check.stderr.split(separator: "\n").first.map(String.init)
-                ?? "'\(name)' is not a valid branch name"
-            detail = detail.trimmingCharacters(in: .whitespaces)
-                .replacingOccurrences(of: "fatal: ", with: "")
-                .replacingOccurrences(of: "error: ", with: "")
+            let detail = GitOutput.firstLine(ofStderr: check.stderr)
             delegate?.reportError(detail.isEmpty ? "'\(name)' is not a valid branch name" : detail)
             return
         }
+        // The check took time: a picker closed meanwhile switches nothing.
+        guard visible == shown else { return }
         namePhase = nil
         delegate?.requestClose(self)
         delegate?.runGitCommand(label: "git switch -c \(name)", args: ["switch", "-c", name])
@@ -650,7 +650,7 @@ class GitBranchesWindow: Window {
     /// its own refusal — and so are remote-tracking rows: `branch -d`
     /// cannot touch them, a remote-side deletion is a different
     /// operation than this picker's `d`.
-    private func deleteSelected(alsoRemote: Bool) {
+    private func deleteSelected(alsoRemote: Bool) async {
         guard let entry = selectedEntry else { return }
         if entry.isCurrent {
             delegate?.reportError("Cannot delete the current branch")
@@ -667,8 +667,10 @@ class GitBranchesWindow: Window {
         if alsoRemote {
             // A refused remote resolution (reported inside) aborts the
             // whole `D` — deleting only the local half of what the user
-            // asked for would be a silent surprise.
-            guard let remote = remoteForDeletion(of: name) else { return }
+            // asked for would be a silent surprise. The lookup took time:
+            // a picker closed meanwhile deletes nothing.
+            let shown = visible
+            guard let remote = await remoteForDeletion(of: name), visible == shown else { return }
             delegate?.runGitCommand(
                 label: "git branch -d \(name)", args: ["branch", "-d", name],
                 then: (label: "git push \(remote) --delete \(name)", args: ["push", remote, "--delete", name]))
@@ -684,24 +686,24 @@ class GitBranchesWindow: Window {
     /// the name comes back with no slash) is not a remote — it falls
     /// through to the sole-remote fallback instead of feeding a
     /// branch name to `git push`.
-    private func remoteForDeletion(of name: String) -> String? {
-        let workDir = workingDirectory
-        let upstream = Shell.git(["rev-parse", "--abbrev-ref", "\(name)@{upstream}"], workDir: workDir)
+    private func remoteForDeletion(of name: String) async -> String? {
+        guard let git else { return nil }
+        let upstream = await git.run(["rev-parse", "--abbrev-ref", "\(name)@{upstream}"])
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if !upstream.hasPrefix("fatal"), let slash = upstream.firstIndex(of: "/") {
             let remote = String(upstream[upstream.startIndex..<slash])
             if !remote.isEmpty { return remote }
         }
-        let remotes = Shell.git(["remote"], workDir: workDir).stdout
+        let remotes = await git.run(["remote"]).stdout
             .split(separator: "\n").map(String.init).filter { !$0.isEmpty }
         if remotes.count == 1 { return remotes[0] }
         delegate?.reportError("Branch '\(name)' has no upstream and the repo has \(remotes.count) remotes")
         return nil
     }
 
-    override func poll() {
-        guard let result = gitTask.consume() else { return }
-        isRefreshing = false
+    /// The fetch's result, delivered on the main actor when it lands.
+    private func refreshLanded(_ result: BranchFetch?) {
+        refreshWait.end()
         if let fetched = result {
             loadFailed = false
             isComplete = fetched.complete
@@ -722,13 +724,5 @@ class GitBranchesWindow: Window {
         }
         dirty = true
         delegate?.requestRender()
-    }
-}
-
-extension GitBranchesWindow: SpinnerWindow {
-    var spinnerActive: Bool { visible && isRefreshing }
-    func tickSpinner() {
-        spinner.tick()
-        dirty = true
     }
 }

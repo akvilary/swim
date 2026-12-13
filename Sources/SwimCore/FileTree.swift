@@ -63,11 +63,19 @@ public struct ListingFlags: Equatable, Sendable {
     public var isIgnored: Bool
     /// Dot-prefixed name.
     public var isHidden: Bool
+    /// For a LOADED directory: the disk stamp of the directory itself
+    /// (mtime + size) taken right before its children were listed. A
+    /// directory's mtime moves when an entry is created, removed or
+    /// renamed in it — which is what the external-change sweep compares
+    /// to tell a stale listing from a fresh one. Nil on a stub.
+    public var stamp: FileStamp?
 
-    public init(isLoaded: Bool = false, isIgnored: Bool = false, isHidden: Bool = false) {
+    public init(isLoaded: Bool = false, isIgnored: Bool = false, isHidden: Bool = false,
+                stamp: FileStamp? = nil) {
         self.isLoaded = isLoaded
         self.isIgnored = isIgnored
         self.isHidden = isHidden
+        self.stamp = stamp
     }
 }
 

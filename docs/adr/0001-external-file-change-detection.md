@@ -69,6 +69,15 @@ a write is guarded regardless of every other lane.**
 All four lanes funnel through `reloadChangedOnDisk` → `applyBufferReload`
 (repaint, git stats, full LSP content resync). No `WindowDelegate` changes.
 
+**Amended with ADR 0007.** The sweep has a second half: the explorer's
+loaded directories are listed again when the disk stamp they were listed
+with moved. And the repository is read ONCE per trigger, after the sweep
+(`sweepExternalChanges`) — never by a reload on its own: on top of a
+request already made, a second one only supersedes it. An arrival asks
+the HEAD question first (one `rev-parse`; a branch switched or a commit
+made in another terminal is read on coming back), and a file's first save
+is an own write to the explorer too (lane 3).
+
 ### Guard rules discovered by review (mandatory)
 
 - **Modal sessions**: the sweep skips the *active* tab while the editor

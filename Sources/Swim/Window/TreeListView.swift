@@ -18,10 +18,11 @@ extension GitChangeClass {
 
 /// A window showing a tree through the shared `TreeListController` —
 /// the connect-by-conforming surface for tree-wide services: the git
-/// name-marks arrive through ONE door (the extension below), the same
-/// doctrine as SpinnerWindow — Application drives every conformance
+/// name-marks arrive through ONE door (the extension below) — the
+/// connect-by-conforming doctrine: Application drives every conformance
 /// through one loop, a new tree window connects by conforming and
 /// joining the list, not by growing the controller.
+@MainActor
 protocol TreeListWindow: AnyObject {
     /// The window's tree list (the shared component).
     var treeList: TreeListController { get }
@@ -66,6 +67,7 @@ extension TreeListWindow {
 /// Enter-collapse would bound-check against the stale (longer) list
 /// and could step the selection past the real end — an invisible,
 /// silently drifting cursor.
+@MainActor
 final class TreeListController {
 
     /// The tree root; nil — the empty list. The root itself is never

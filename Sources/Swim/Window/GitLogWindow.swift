@@ -1,12 +1,11 @@
 import Foundation
 import SwimCore
 
-/// The fetch payload: the branch the listing answers to (for the
-/// plate — `Log @ branch`, the panel's naming idiom), the
-/// request-time (phase, query) — the landing's freshness guard — and
-/// the outcome.
+/// The fetch payload: the request-time (phase, query) — the landing's
+/// freshness guard — and the outcome. The branch is not part of it:
+/// the plate reads the manager's, the same value the panel and the
+/// status bar show.
 private struct LogFetch {
-    let branch: String
     /// Request-time identity of the query this fetch answers to. The
     /// landing compares it with the CURRENT state and drops itself
     /// when they differ: BackgroundTask's newest-wins orders STARTS,
@@ -95,8 +94,14 @@ private struct DiffFetch {
 /// empty restores the plain branch log through the same re-query
 /// path). In the diff: `j/k`, `yy` copies lines, `V` visual, Esc
 /// returns to the list.
+@MainActor
 class GitLogWindow: Window {
     override var availableModes: [WindowMode] { [.insert, .menu, .visualLine, .command] }
+
+    /// The door to git and the owner of the branch the plate names:
+    /// the listing is fetched through it, the branch is read from its
+    /// last status landing as drawn.
+    var git: GitManager?
 
     /// A typing phase (message or hash query) is the window's insert
     /// mode; list navigation is menu mode.
@@ -123,20 +128,16 @@ class GitLogWindow: Window {
     /// The loaded `commits` exhausted git's matches — no page can add
     /// anything.
     private var isComplete = false
-    private(set) var isRefreshing = false
+    /// The listing's fetch in flight — an animated wait.
+    private let listWait = SpinnerWait()
+    var isRefreshing: Bool { listWait.isActive }
     /// The last fetch failed (not a repository) — the body says so
     /// instead of the misleading "no commits".
     private var loadFailed = false
     /// The repository has no commits yet (a fresh repo; git refuses
     /// `log`) — an honest state, distinct from a failure.
     private var noCommitsYet = false
-    /// The branch the listing answers to — the plate's `@ branch` part
-    /// (the panel's naming idiom). Empty until the first fetch lands
-    /// and on an unborn branch (git refuses the probe there); detached
-    /// HEAD reports "HEAD" and the plate says so, honestly.
-    private var currentBranch: String = ""
     private let gitTask = BackgroundTask<LogFetch>()
-    private var spinner = Spinner()
 
     // MARK: - Query phases
 
@@ -174,16 +175,12 @@ class GitLogWindow: Window {
     /// The diff fetch failed — the body says so; stderr is never
     /// rendered as diff content.
     private var diffFailed = false
-    private(set) var isDiffLoading = false
-    private var diffSpinner = Spinner()
+    /// The commit diff's load in flight — the second animated wait: a
+    /// list load and a diff load can be in flight together, and neither
+    /// freezes while the other ticks.
+    private let diffWait = SpinnerWait()
+    var isDiffLoading: Bool { diffWait.isActive }
     private let diffTask = BackgroundTask<DiffFetch>()
-
-    var workingDirectory: String = "" {
-        // Assigned only by prepare (a fresh open): the reload must not
-        // keep the previous visit's cursor — the fresh page parks on
-        // HEAD.
-        didSet { refresh(keepingSelection: false) }
-    }
 
     /// The input line's prompt — a constant per phase, so drawing and
     /// caret math can never drift apart.
@@ -231,23 +228,22 @@ class GitLogWindow: Window {
 
     /// Fresh open state: empty queries, first page only, the cursor
     /// parked on HEAD, list reloaded — a commit may have landed since
-    /// the last visit. The previous visit's rows, verdicts AND branch
-    /// are wiped too (the panel's prepareOpen idiom): stale rows —
+    /// the last visit. The previous visit's rows and verdicts are
+    /// wiped too (the panel's prepareOpen idiom): stale rows —
     /// possibly a FILTERED subset — must not flash under a plate that
     /// no longer names their query, and a branch switched while the
-    /// window was closed must not pretend; branch and rows ride one
-    /// fetch and land in the same frame. The previous visit's DIFF is
-    /// wiped the same way: the window can be closed straight out of
-    /// it (Ctrl+X, the toggle, `:q` skip the Esc exit), and a stale
-    /// diff of a dead session must not return.
-    func prepare(workingDirectory: String) {
+    /// window was closed must not pretend — the application refreshes
+    /// the manager on this open, so the plate follows the branch. The
+    /// previous visit's DIFF is wiped the same way: the window can be
+    /// closed straight out of it (Ctrl+X, the toggle, `:q` skip the
+    /// Esc exit), and a stale diff of a dead session must not return.
+    func prepare() {
         searchPhase = .message
         messageQuery = ""
         messageCursorPos = 0
         hashQuery = ""
         hashCursorPos = 0
         commits = []
-        currentBranch = ""
         loadFailed = false
         noCommitsYet = false
         selectedIndex = 0
@@ -264,24 +260,26 @@ class GitLogWindow: Window {
         diffVisualStart = 0
         pendingY = false
         diffFailed = false
-        isDiffLoading = false
+        diffWait.end()
         headerPlate = nil
         mode = .menu
-        self.workingDirectory = workingDirectory
         dirty = true
+        // A fresh open: the reload must not keep the previous visit's
+        // cursor — the fresh page parks on HEAD.
+        refresh(keepingSelection: false)
     }
 
     func refresh(keepingSelection: Bool = true) {
-        guard !workingDirectory.isEmpty else { return }
+        guard let git else { return }
         // The hash phase with a too-short prefix resolves nothing —
         // no fetch; the page on screen stays honest (the tail says
         // why), the previous result with it.
         guard !hashQueryTooShort else {
-            isRefreshing = false
+            listWait.end()
             dirty = true
             return
         }
-        isRefreshing = true
+        listWait.begin(shownBy: self)
         // A new fetch invalidates the previous failure verdicts — the
         // body shows the loading state, not a stale message.
         loadFailed = false
@@ -289,7 +287,6 @@ class GitLogWindow: Window {
         dirty = true
         // Captured at request time: a queued closure must carry the
         // query it was started for, immune to later keystrokes.
-        let workDir = workingDirectory
         let limit = listLimit
         let phase = searchPhase
         let message = messageQuery
@@ -299,13 +296,7 @@ class GitLogWindow: Window {
         // (requestQuery mirrors the normalization below).
         let epochPhase = phase
         let epochQuery = phase == .message ? message : hash
-        gitTask.start {
-            // The branch rides the same fetch: the plate names it
-            // (`Log @ branch`). One probe per refresh, next to the
-            // query itself — the panel fetches the same way.
-            let branchResult = Shell.git(["rev-parse", "--abbrev-ref", "HEAD"], workDir: workDir)
-            let branch = branchResult.exitCode == 0
-                ? branchResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        gitTask.start({
             var args = ["log", "-n", "\(limit)", "--format=%h|%s"]
             switch phase {
             case .message:
@@ -328,38 +319,36 @@ class GitLogWindow: Window {
                 // flattened: outside a repository rev-parse dies with
                 // its own fatal — reporting "no matching commit"
                 // there would be a lie the message phase never tells.
-                let resolve = Shell.git(
-                    ["rev-parse", "--verify", "--quiet", "\(hash)^{commit}"],
-                    workDir: workDir)
+                let resolve = await git.run(["rev-parse", "--verify", "--quiet", "\(hash)^{commit}"])
                 guard resolve.exitCode == 0 else {
                     if resolve.stderr.contains("not a git repository") {
-                        return LogFetch(branch: branch, phase: epochPhase, query: epochQuery, result: .loadFailed)
+                        return LogFetch(phase: epochPhase, query: epochQuery, result: .loadFailed)
                     }
-                    return LogFetch(branch: branch, phase: epochPhase, query: epochQuery, result: .hashNotFound)
+                    return LogFetch(phase: epochPhase, query: epochQuery, result: .hashNotFound)
                 }
                 let resolved = resolve.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !resolved.isEmpty else { return LogFetch(branch: branch, phase: epochPhase, query: epochQuery, result: .hashNotFound) }
+                guard !resolved.isEmpty else { return LogFetch(phase: epochPhase, query: epochQuery, result: .hashNotFound) }
                 args.append(resolved)
             }
-            let result = Shell.git(args, workDir: workDir)
+            let result = await git.run(args)
             guard result.exitCode == 0 else {
                 // Two honest failures, told apart by stderr — safe:
                 // Shell pins children to English (AppLocale). A fresh
                 // repository is a state, not an error.
                 if result.stderr.contains("does not have any commits yet") {
-                    return LogFetch(branch: branch, phase: epochPhase, query: epochQuery, result: .noCommitsYet)
+                    return LogFetch(phase: epochPhase, query: epochQuery, result: .noCommitsYet)
                 }
-                return LogFetch(branch: branch, phase: epochPhase, query: epochQuery, result: .loadFailed)
+                return LogFetch(phase: epochPhase, query: epochQuery, result: .loadFailed)
             }
             // Completeness is git's own page fullness — the RAW line
             // count, not the parsed entries (the parser drops
             // malformed lines and must not read as a short page).
             let rawLines = result.stdout.split(separator: "\n", omittingEmptySubsequences: true).count
-            return LogFetch(branch: branch, phase: epochPhase, query: epochQuery,
+            return LogFetch(phase: epochPhase, query: epochQuery,
                             result: .page(entries: CommitLog.parse(result.stdout),
                                          complete: rawLines < limit,
                                          keepsSelection: keep))
-        }
+        }, delivering: listLanded)
     }
 
     // MARK: - Keys
@@ -381,7 +370,7 @@ class GitLogWindow: Window {
         case .char("y"):
             if let entry = selectedEntry { Terminal.shared.osc52Copy(entry.hash) }
         case .char("Y"):
-            copyFullMessage()
+            act { await self.copyFullMessage() }
         case .char("i"):
             searchPhase = .message
             messageCursorPos = messageQuery.count
@@ -541,23 +530,16 @@ class GitLogWindow: Window {
 
     /// `Y` — the commit's full message (subject + body) to the
     /// clipboard. Fetched on demand: rows carry subjects only, and
-    /// preloading bodies would waste bytes on every page. Sync on the
-    /// main thread — the panel's `C` prefill makes the same call. A
+    /// preloading bodies would waste bytes on every page. An action
+    /// (Window.act) — the panel's `C` prefill reads the same way. A
     /// failure (the commit gc'ed between the list and the press) is
     /// reported, not swallowed into a silent empty copy.
-    private func copyFullMessage() {
-        guard let entry = selectedEntry else { return }
-        let result = Shell.git(["show", "-s", "--format=%B", entry.hash], workDir: workingDirectory)
-        guard result.exitCode == 0 else {
-            var detail = result.stderr.split(separator: "\n").first.map(String.init) ?? ""
-            detail = detail.trimmingCharacters(in: .whitespaces)
-                .replacingOccurrences(of: "fatal: ", with: "")
-                .replacingOccurrences(of: "error: ", with: "")
-            delegate?.reportError(detail.isEmpty ? "git show failed" : detail)
+    private func copyFullMessage() async {
+        guard let entry = selectedEntry, let git else { return }
+        guard let message = await git.commitMessage(of: entry.hash) else {
+            delegate?.reportError("Could not read commit \(entry.hash)")
             return
         }
-        // Trim only the ends — inner line breaks are the message.
-        let message = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
         Terminal.shared.osc52Copy(message)
     }
@@ -566,10 +548,11 @@ class GitLogWindow: Window {
 
     /// Enter — the commit's diff (`git show`). Read-only and
     /// hash-addressed: immutable, never re-requested by a refresh
-    /// (unlike the panel's file diffs, no ordering clock exists
-    /// here), so Esc returns to whatever fresh list the refreshes
-    /// delivered meanwhile.
+    /// (unlike the panel's file diffs, which a refresh re-requests
+    /// unless one was asked for since it began), so Esc returns to
+    /// whatever fresh list the refreshes delivered meanwhile.
     private func runCommitDiff(_ hash: String) {
+        guard let git else { return }
         diffHash = hash
         diffLines = []
         diffGutter = []
@@ -578,21 +561,20 @@ class GitLogWindow: Window {
         diffCursorRow = 0
         diffVisualStart = 0
         diffFailed = false
-        isDiffLoading = true
+        diffWait.begin(shownBy: self)
         showDiff = true
         mode = .menu
         pendingY = false
         dirty = true
-        let workDir = workingDirectory
-        diffTask.start {
-            let result = Shell.git(["show", hash], workDir: workDir)
+        diffTask.start({
+            let result = await git.run(["show", hash])
             guard result.exitCode == 0 else {
                 return DiffFetch(lines: [], failed: true)
             }
             return DiffFetch(
                 lines: result.combined.split(separator: "\n", omittingEmptySubsequences: false),
                 failed: false)
-        }
+        }, delivering: diffLanded)
     }
 
     private func ensureDiffCursorVisible() {
@@ -619,74 +601,70 @@ class GitLogWindow: Window {
         Terminal.shared.osc52Copy(text)
     }
 
-    // MARK: - Poll
+    // MARK: - Landings
 
-    override func poll() {
-        var anyUpdate = false
+    /// The commit diff's result — only while this diff is the one loading
+    /// (a view closed meanwhile leaves the flag set and drops it here).
+    private func diffLanded(_ fetch: DiffFetch) {
+        guard isDiffLoading else { return }
+        diffWait.end()
+        if fetch.failed {
+            diffFailed = true
+            diffLines = []
+            diffGutter = []
+            diffGutterWidth = 4
+        } else {
+            diffLines = fetch.lines
+            let parsed = DiffGutter.parse(diffLines)
+            diffGutter = parsed.entries
+            diffGutterWidth = parsed.width
+        }
+        dirty = true
+        delegate?.requestRender()
+    }
 
-        if isDiffLoading, let fetch = diffTask.consume() {
-            isDiffLoading = false
-            if fetch.failed {
-                diffFailed = true
-                diffLines = []
-                diffGutter = []
-                diffGutterWidth = 4
-            } else {
-                diffLines = fetch.lines
-                let parsed = DiffGutter.parse(diffLines)
-                diffGutter = parsed.entries
-                diffGutterWidth = parsed.width
+    /// The listing's result.
+    private func listLanded(_ fetch: LogFetch) {
+        listWait.end()
+        // The freshness guard: a landing for a query the user has
+        // since left is dropped whole — the last applied state stays.
+        // isRefreshing's flip still repaints (the "… loading" tail
+        // goes away).
+        if fetch.phase == searchPhase && fetch.query == requestQuery {
+            switch fetch.result {
+            case .page(let entries, let complete, let keepsSelection):
+                isComplete = complete
+                loadFailed = false
+                noCommitsYet = false
+                // Keeping is ownership-bound: a selection exists only
+                // in menu mode, so even a keep-intent fetch (an
+                // external refresh from a finished git command) resets
+                // to the first row when it lands mid-typing — the
+                // parked index must not drift while the user types.
+                let keptHash = keepsSelection && !inputMode ? selectedEntry?.hash : nil
+                commits = entries
+                resolveSelection(keeping: keptHash)
+            case .noCommitsYet:
+                noCommitsYet = true
+                commits = []
+                isComplete = true
+                selectedIndex = 0
+                ensureVisible()
+            case .loadFailed:
+                loadFailed = true
+                commits = []
+                isComplete = false
+                selectedIndex = 0
+                ensureVisible()
+            case .hashNotFound:
+                commits = []
+                isComplete = true
+                selectedIndex = 0
+                ensureVisible()
             }
-            anyUpdate = true
         }
-
-        if let fetch = gitTask.consume() {
-            isRefreshing = false
-            // The freshness guard: a landing for a query the user has
-            // since left is dropped whole (branch included) — the last
-            // applied state stays. isRefreshing's flip still repaints
-            // (the "… loading" tail goes away).
-            if fetch.phase == searchPhase && fetch.query == requestQuery {
-                currentBranch = fetch.branch
-                switch fetch.result {
-                case .page(let entries, let complete, let keepsSelection):
-                    isComplete = complete
-                    loadFailed = false
-                    noCommitsYet = false
-                    // Keeping is ownership-bound: a selection exists only
-                    // in menu mode, so even a keep-intent fetch (an
-                    // external refresh from a finished git command) resets
-                    // to the first row when it lands mid-typing — the
-                    // parked index must not drift while the user types.
-                    let keptHash = keepsSelection && !inputMode ? selectedEntry?.hash : nil
-                    commits = entries
-                    resolveSelection(keeping: keptHash)
-                case .noCommitsYet:
-                    noCommitsYet = true
-                    commits = []
-                    isComplete = true
-                    selectedIndex = 0
-                    ensureVisible()
-                case .loadFailed:
-                    loadFailed = true
-                    commits = []
-                    isComplete = false
-                    selectedIndex = 0
-                    ensureVisible()
-                case .hashNotFound:
-                    commits = []
-                    isComplete = true
-                    selectedIndex = 0
-                    ensureVisible()
-                }
-            }
-            anyUpdate = true
-        }
-
-        if anyUpdate {
-            dirty = true
-            delegate?.requestRender()
-        }
+        dirty = true
+        delegate?.requestRender()
     }
 
     // MARK: - Drawing
@@ -732,13 +710,13 @@ class GitLogWindow: Window {
         return .insertCaret(row: y, col: x + col)
     }
 
-    /// The plate's title: `Log @ branch` (the panel's naming idiom —
-    /// no "@ branch" until the first fetch lands, none on an unborn
-    /// branch), `Found by … @ branch` while a query is active (the
-    /// input row is not visible in menu mode — the title is the only
-    /// reminder that the list is filtered).
+    /// The plate's title: `Log @ branch`, `Found by … @ branch` while
+    /// a query is active (the input row is not visible in menu mode —
+    /// the title is the only reminder that the list is filtered). The
+    /// branch is the manager's, read as drawn — the value the status
+    /// bar shows.
     private var plateTitle: String {
-        let branch = currentBranch.isEmpty ? "" : " @ \(currentBranch)"
+        let branch = git?.branchSuffix ?? ""
         switch searchPhase {
         case .message:
             let q = messageQuery.trimmingCharacters(in: .whitespaces)
@@ -753,7 +731,7 @@ class GitLogWindow: Window {
         if isRefreshing, commits.isEmpty {
             // Nothing on screen yet — say so in the plate, spinner in
             // the body below.
-            headerPlate = HeaderPlate(text: " \(spinner.glyph) \(plateTitle) ", fg: Theme.blue)
+            headerPlate = HeaderPlate(text: " \(listWait.glyph) \(plateTitle) ", fg: Theme.blue)
             drawPlate()
             return
         }
@@ -770,7 +748,7 @@ class GitLogWindow: Window {
 
         if list.isEmpty {
             if isRefreshing {
-                drawCenteredMessage("\(spinner.glyph) Loading commits...", fg: Theme.blue)
+                drawCenteredMessage("\(listWait.glyph) Loading commits...", fg: Theme.blue)
                 return
             }
             let msg: String
@@ -825,9 +803,9 @@ class GitLogWindow: Window {
     private func drawDiff() {
         let title = "COMMIT \(diffHash)"
         if isDiffLoading {
-            headerPlate = HeaderPlate(text: " \(diffSpinner.glyph) \(title) ", fg: Theme.blue)
+            headerPlate = HeaderPlate(text: " \(diffWait.glyph) \(title) ", fg: Theme.blue)
             drawPlate()
-            drawCenteredMessage("\(diffSpinner.glyph) Loading...", fg: Theme.blue)
+            drawCenteredMessage("\(diffWait.glyph) Loading...", fg: Theme.blue)
             return
         }
         if diffFailed {
@@ -855,17 +833,5 @@ class GitLogWindow: Window {
             scrollOffset: diffScrollOffset,
             cursorRow: diffCursorRow,
             visualRange: mode == .visualLine ? diffVisualRange() : nil)
-    }
-}
-
-extension GitLogWindow: SpinnerWindow {
-    var spinnerActive: Bool { visible && (isRefreshing || isDiffLoading) }
-    func tickSpinner() {
-        // Each wait animates its own spinner — a list load and a
-        // diff load can be in flight together, and neither freezes
-        // while the other ticks.
-        if isDiffLoading { diffSpinner.tick() }
-        if isRefreshing { spinner.tick() }
-        dirty = true
     }
 }

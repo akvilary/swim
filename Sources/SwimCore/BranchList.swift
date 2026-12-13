@@ -16,7 +16,7 @@
 /// side-effect-free so it is unit-testable in isolation
 /// (Tests/SwimCoreTests/BranchListTests.swift).
 public enum BranchList {
-    public struct Entry: Equatable {
+    public struct Entry: Equatable, Sendable {
         /// Short ref name (refname:short — "feature/x" or
         /// "origin/feature/x", not "refs/heads/feature/x").
         public let name: String

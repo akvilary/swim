@@ -27,6 +27,7 @@ struct CursorRenderInfo {
     }
 }
 
+@MainActor
 class Renderer {
     private let terminal: Terminal
     private var prevScreenCells: [Cell?] = []

@@ -10,6 +10,7 @@ import Testing
 /// Enter. Deliberately not vim: v_r (visual), gr/gR, CTRL-E/CTRL-Y
 /// and digraphs, Ctrl+V-quoted literal CR, and `.` repeat (the app
 /// has no dot command at all).
+@MainActor
 struct NormalReplaceTests {
 
     /// A window over synthetic content with the cursor placed by

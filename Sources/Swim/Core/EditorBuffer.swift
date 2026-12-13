@@ -15,20 +15,13 @@ struct GitLineStatus {
     var unstaged: Set<Int> = []
 }
 
-/// Disk-file fingerprint: what vim remembers per buffer (mtime + size;
-/// vim also tracks mode, which swim doesn't need — it serves vim's
-/// readonly detection, not freshness). A cheap PRE-filter for "the file
-/// changed" — the final arbiter is the content comparison in
-/// `BufferManager.reload`, so a false positive (a bare `touch`) is
-/// harmless: the file is re-read, found equal, and only the stamp moves.
-/// Consistent with PreviewWindow/SearchResults, which fingerprint the
-/// same way. One `attributesOfItem` call produces both fields.
-struct FileStamp: Equatable {
-    var mtime: TimeInterval
-    var size: Int
-}
+// Disk-file fingerprint: mtime + size of the file a path RESOLVES to —
+// SwimCore's FileStamp is the ONE stamping implementation for the
+// editor's tabs, the preview and the search session; the per-consumer
+// nil-policies stay at their sites (see FileStamp's docs).
 
 /// Per-file editor state. One tab == one EditorBuffer.
+@MainActor
 final class EditorBuffer {
     let buffer: PieceTable
     let filePath: String?
@@ -75,10 +68,13 @@ final class EditorBuffer {
     /// File fingerprint (mtime+size) as of the last load/save — the
     /// external-change sweep compares against it to detect disk rewrites
     /// (a git pull merge, a command run in the embedded terminal, an
-    /// external agent — see ADR 0001). Nil = unknown (the file could not
-    /// be stated at open). The pre-write guard in `saveOrConfirm` reads
-    /// it too; nil on disk SKIPS the guard, so `:w` recreates a deleted
-    /// file — vim semantics.
+    /// external agent — see ADR 0001). Nil = unknown: the file could not
+    /// be stated at open, OR it was never read (makeTab stamps only
+    /// content actually read — a stat-able path whose read failed keeps
+    /// no stamp). The pre-write guard in `saveOrConfirm` reads it too:
+    /// nil ON DISK skips the guard, so `:w` recreates a deleted file
+    /// (vim semantics), while a nil stamp under a stat-able disk ASKS —
+    /// never a silent overwrite of a file the buffer never held.
     var fileStamp: FileStamp? = nil
     /// Line-level git status for the gutter number coloring (nil — not
     /// fetched / not in a repository). Stored per tab so it survives tab
@@ -91,12 +87,20 @@ final class EditorBuffer {
         self.filePath = filePath
     }
 
+    /// The untitled sentinel — a fresh empty buffer with no path. ONE
+    /// constructor: the manager's startup tab, the `[No Name]` the last
+    /// close leaves behind and the entry's `""` target are the same thing.
+    static func untitled() -> EditorBuffer {
+        EditorBuffer(buffer: PieceTable(text: ""))
+    }
+
     var displayName: String {
-        guard let path = filePath, !path.isEmpty else { return "[No Name]" }
+        guard let path = filePath else { return "[No Name]" }
         return (path as NSString).lastPathComponent
     }
 }
 
+@MainActor
 final class BufferManager {
     private(set) var buffers: [EditorBuffer] = []
     private(set) var activeIndex: Int = 0
@@ -107,43 +111,88 @@ final class BufferManager {
     var anyModified: Bool { buffers.contains { $0.modified } }
 
     init() {
-        buffers.append(EditorBuffer(buffer: PieceTable(text: "")))
+        buffers.append(EditorBuffer.untitled())
     }
 
-    /// Resolves relative paths against the CWD and collapses `..`/`.` so that
-    /// tab dedup and LSP uri matching are stable.
-    static func normalize(_ path: String) -> String {
-        guard !path.isEmpty else { return path }
-        return URL(fileURLWithPath: path).standardizedFileURL.path
+    /// The tab already showing a NORMALIZED path — the one-tab-per-file
+    /// lookup every by-path operation goes through (open, replace,
+    /// reload, the keyed access below).
+    private func tabIndex(forNormalized normalized: String) -> Int? {
+        buffers.firstIndex { $0.filePath == normalized }
     }
 
     func buffer(forNormalizedPath path: String) -> EditorBuffer? {
-        buffers.first { $0.filePath == path }
+        tabIndex(forNormalized: path).map { buffers[$0] }
     }
 
-    /// File fingerprint (mtime+size), or nil when the file cannot be
-    /// stated (missing/unreadable).
-    static func fileStamp(of path: String) -> FileStamp? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let date = attrs[.modificationDate] as? Date,
-              let size = attrs[.size] as? NSNumber else { return nil }
-        return FileStamp(mtime: date.timeIntervalSince1970, size: size.intValue)
+    /// The failure of a buffer entry: the path denotes a directory —
+    /// never a buffer. The message is vim's E502 text without the
+    /// code (the repo's convention for vim-shaped errors), composed
+    /// once; the path is shown AS TYPED.
+    enum OpenError: Error, Equatable {
+        case isDirectory(String)
+
+        var message: String {
+            switch self {
+            case .isDirectory(let path):
+                return "\"\(path)\" is a directory"
+            }
+        }
+    }
+
+    /// The ONE way a user-typed path becomes a buffer target: a
+    /// leading `~` resolves against the SESSION home (`UserHome` —
+    /// under elevation the invoking user's, the same `~` the
+    /// terminal's `cd` means; never against the real uid's passwd
+    /// entry the way Foundation's own expansion inside
+    /// `URL(fileURLWithPath:)` would — the hidden eleventh tilde
+    /// site), and a directory is refused. The returned target is the
+    /// tab's ONLY input — its identity is derived from it and nothing
+    /// is read from any other path.
+    private static func entryPath(_ path: String, home: String) throws(OpenError) -> String {
+        let target = UserHome.expandTilde(path, home: home)
+        if PathResolver.isDirectory(target) {
+            throw .isDirectory(path)
+        }
+        return target
+    }
+
+    /// A tab for a RESOLVED target. Its identity, its content read and
+    /// its stamp all address the SAME path — the normalized identity —
+    /// so nothing is read from anywhere but the file the tab is named
+    /// after (a read of the raw target let a lexical `..` past a
+    /// dangling link NAME a real sibling file while reading nothing;
+    /// `:w` then truncated it). A stamp is recorded only for content
+    /// that was actually read: a failed read of an existing path leaves
+    /// it nil — "unknown" — and the pre-write guard ASKS before any
+    /// overwrite instead of letting an empty buffer truncate the file.
+    /// The untitled sentinel is an empty buffer with no path, never a
+    /// read of "".
+    private static func makeTab(target: String) -> EditorBuffer {
+        let normalized = PathResolver.normalize(target)
+        guard !normalized.isEmpty else { return EditorBuffer.untitled() }
+        guard let table = PieceTable.fromFile(normalized) else {
+            return EditorBuffer(buffer: PieceTable(text: ""), filePath: normalized)
+        }
+        let tab = EditorBuffer(buffer: table, filePath: normalized)
+        tab.fileStamp = FileStamp.of(normalized)
+        return tab
     }
 
     /// Opens a file in a new tab, or switches to the existing tab when the file
     /// is already open. The pristine `[No Name]` buffer created at startup is
     /// replaced by the first opened file instead of piling up as a tab.
-    /// Returns the buffer and whether a new tab was created.
+    /// Returns the buffer and whether a new tab was created. Refuses a
+    /// directory — the ONLY throw.
     @discardableResult
-    func open(path: String) -> (buffer: EditorBuffer, isNew: Bool) {
-        let normalized = Self.normalize(path)
-        if let idx = buffers.firstIndex(where: { $0.filePath == normalized }) {
+    func open(path: String, home: String = UserHome.path) throws(OpenError) -> (buffer: EditorBuffer, isNew: Bool) {
+        let target = try Self.entryPath(path, home: home)
+        let normalized = PathResolver.normalize(target)
+        if let idx = tabIndex(forNormalized: normalized) {
             activeIndex = idx
             return (buffers[idx], false)
         }
-        let table = PieceTable.fromFile(path) ?? PieceTable(text: "")
-        let tab = EditorBuffer(buffer: table, filePath: normalized.isEmpty ? nil : normalized)
-        tab.fileStamp = normalized.isEmpty ? nil : Self.fileStamp(of: normalized)
+        let tab = Self.makeTab(target: target)
         if buffers.count == 1, let only = buffers.first,
            only.filePath == nil, !only.modified, only.buffer.totalLength == 0 {
             buffers[0] = tab
@@ -179,12 +228,24 @@ final class BufferManager {
         reload(path: path, force: true)
     }
 
+    /// Why a forced reload of `path` could not happen — the guard's own
+    /// vocabulary, so the prompt never blames the wrong thing: an
+    /// unstattable file is gone; a stat-able one that still will not
+    /// read (unreadable, a FIFO, a path that became a directory) was
+    /// never loaded — a different failure, named so. The edits are kept
+    /// in both cases.
+    static func reloadFailureMessage(for path: String) -> String {
+        FileStamp.of(path) == nil
+            ? "File no longer exists on disk — edits kept"
+            : "Cannot read the file — edits kept"
+    }
+
     private func reload(path: String, force: Bool) -> EditorBuffer? {
-        let normalized = Self.normalize(path)
-        guard let idx = buffers.firstIndex(where: { $0.filePath == normalized }) else { return nil }
+        let normalized = PathResolver.normalize(path)
+        guard let idx = tabIndex(forNormalized: normalized) else { return nil }
         let tab = buffers[idx]
         guard force || !tab.modified, let table = PieceTable.fromFile(normalized) else { return nil }
-        let newStamp = Self.fileStamp(of: normalized)
+        let newStamp = FileStamp.of(normalized)
         if !force, tab.buffer.getAllText() == table.getAllText() {
             tab.fileStamp = newStamp
             return nil
@@ -226,7 +287,7 @@ final class BufferManager {
         // elements in `buffers` mid-loop safely.
         for tab in buffers where !tab.modified && tab !== skipping {
             guard let path = tab.filePath,
-                  let diskStamp = Self.fileStamp(of: path),
+                  let diskStamp = FileStamp.of(path),
                   diskStamp != tab.fileStamp,
                   let fresh = reloadIfClean(path: path) else { continue }
             reloaded.append(fresh)
@@ -245,7 +306,7 @@ final class BufferManager {
         if active.modified && !force { return .refusedModified }
         let removed = active
         if buffers.count == 1 {
-            buffers[0] = EditorBuffer(buffer: PieceTable(text: ""))
+            buffers[0] = EditorBuffer.untitled()
             activeIndex = 0
         } else {
             buffers.remove(at: activeIndex)
@@ -257,16 +318,27 @@ final class BufferManager {
     /// `:e` semantics — replaces the content of the current tab. If the target
     /// file is already open in another tab, switches there instead (preserving
     /// the one-tab-per-file invariant). Returns the discarded buffer, or nil
-    /// when a switch/refill happened.
-    func replaceCurrent(path: String) -> EditorBuffer? {
-        let normalized = Self.normalize(path)
-        if let idx = buffers.firstIndex(where: { $0.filePath == normalized }) {
+    /// when a switch/refusal happened. Refuses a directory — the ONLY throw.
+    func replaceCurrent(path: String, home: String = UserHome.path) throws(OpenError) -> EditorBuffer? {
+        replaceCurrent(target: try Self.entryPath(path, home: home))
+    }
+
+    /// Replaces the current tab with a fresh `[No Name]` — the untitled
+    /// sentinel is an explicit operation, not a read of "" that happens
+    /// to fail (the commit window reuses its editor between messages;
+    /// a failure here would leave the PREVIOUS message in place).
+    func replaceCurrentWithUntitled() -> EditorBuffer? {
+        replaceCurrent(target: "")
+    }
+
+    /// The install over a RESOLVED target ("" — the untitled sentinel).
+    private func replaceCurrent(target: String) -> EditorBuffer? {
+        let normalized = PathResolver.normalize(target)
+        if let idx = tabIndex(forNormalized: normalized) {
             activeIndex = idx
             return nil
         }
-        let table = PieceTable.fromFile(path) ?? PieceTable(text: "")
-        let fresh = EditorBuffer(buffer: table, filePath: normalized.isEmpty ? nil : normalized)
-        fresh.fileStamp = normalized.isEmpty ? nil : Self.fileStamp(of: normalized)
+        let fresh = Self.makeTab(target: target)
         let old = active
         buffers[activeIndex] = fresh
         return old
@@ -275,7 +347,7 @@ final class BufferManager {
     /// The file was just written by `:w` — record its fingerprint so the
     /// external-change sweep doesn't flag our own save.
     func noteSaved() {
-        if let path = active.filePath { active.fileStamp = Self.fileStamp(of: path) }
+        if let path = active.filePath { active.fileStamp = FileStamp.of(path) }
     }
 
     /// `gt` / `gT` — cycle active tab with wrap-around.

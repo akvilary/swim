@@ -39,14 +39,16 @@ enum Key: Equatable {
     case paste(String)
     case unknown(String)
 
-    static func parse(from terminal: Terminal) -> Key? {
-        guard let b = terminal.readByte() else { return nil }
+    /// Reads one key from `input` (the terminal by default). Blocking for
+    /// the bytes of a sequence; nil — nothing readable (end of input).
+    static func parse(from input: Int32 = TerminalInput.standardInput) -> Key? {
+        guard let b = TerminalInput.readByte(input) else { return nil }
 
         if b == 27 {
-            if !terminal.bytesAvailable() {
+            if TerminalInput.availability(input, timeoutMs: TerminalInput.escapeDecisionMs) != .readable {
                 return .escape
             }
-            guard let b2 = terminal.readByte() else { return .escape }
+            guard let b2 = TerminalInput.readByte(input) else { return .escape }
 
             if b2 == 91 {
                 // '[' — CSI sequence: scan parameter bytes (0x30–0x3F) up
@@ -54,7 +56,7 @@ enum Key: Equatable {
                 // (params, final) pair — see csiKey(params:final:).
                 var params = ""
                 var finalByte: UInt8? = nil
-                while let byte = terminal.readByte() {
+                while let byte = TerminalInput.readByte(input) {
                     if byte >= 0x30 && byte <= 0x3F {
                         params.append(Character(UnicodeScalar(byte)))
                     } else if byte >= 0x20 && byte <= 0x2F {
@@ -68,14 +70,14 @@ enum Key: Equatable {
                     return .unknown("\u{1b}[" + params)
                 }
                 if params == "200", fin == 126 {
-                    return Self.readBracketedPaste(from: terminal)
+                    return Self.readBracketedPaste(from: input)
                 }
                 if let key = Self.csiKey(params: params, final: fin) {
                     return key
                 }
                 return .unknown("\u{1b}[\(params)\(String(UnicodeScalar(fin)))")
             } else if b2 == 79 {
-                guard let b3 = terminal.readByte() else { return .unknown("\u{1b}O") }
+                guard let b3 = TerminalInput.readByte(input) else { return .unknown("\u{1b}O") }
                 switch b3 {
                 case 65: return .up
                 case 66: return .down
@@ -115,24 +117,29 @@ enum Key: Equatable {
             else if b < 240 { cont = 2 }
             else { cont = 3 }
             for _ in 0..<cont {
-                if let next = terminal.readByte() { bytes.append(next) }
+                if let next = TerminalInput.readByte(input) { bytes.append(next) }
                 else { break }
             }
             if let str = String(bytes: bytes, encoding: .utf8), let c = str.first {
                 return .char(c)
             }
-            return nil
+            // A lead byte whose text does not decode: no key — and
+            // not the end of the input either.
+            return .unknown(String(decoding: bytes, as: UTF8.self))
         }
 
-        return nil
+        // Every other byte (NUL, Ctrl+\, Ctrl+], C1 controls, an invalid
+        // lead): no key. Nil is reserved for the end of the input alone:
+        // the reader ends the stream on it, and the editor leaves on that.
+        return .unknown(String(UnicodeScalar(b)))
     }
 
     /// Reads a bracketed-paste payload — everything up to the ESC[201~
     /// end marker — with the incremental marker matching and newline
     /// normalization living in SwimCore.BracketedPaste (tested there).
-    private static func readBracketedPaste(from terminal: Terminal) -> Key {
+    private static func readBracketedPaste(from input: Int32) -> Key {
         var scanner = BracketedPaste.Scanner()
-        while let b = terminal.readByte() {
+        while let b = TerminalInput.readByte(input) {
             if case .done(let text) = scanner.feed(b) {
                 return .paste(text)
             }

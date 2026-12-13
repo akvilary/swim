@@ -1,3 +1,4 @@
+@MainActor
 class TabBarWindow: Window {
     weak var tabsSource: EditorWindow?
 

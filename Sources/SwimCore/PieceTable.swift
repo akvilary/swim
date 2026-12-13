@@ -48,7 +48,7 @@ public final class PieceTable {
     }
 
     public static func fromFile(_ path: String) -> PieceTable? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return nil }
+        guard let data = FileReader.data(at: path) else { return nil }
         return PieceTable(data: [UInt8](data))
     }
 

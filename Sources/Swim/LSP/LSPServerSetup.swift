@@ -8,6 +8,7 @@ import SwimCore
 /// the exhaustive switch over the resolved Behavior. A new Behavior
 /// case fails compilation here until handled; the behavior binding
 /// lives on the table's row itself, so a key rename cannot detach it.
+@MainActor
 enum LSPServerSetup {
 
     /// Called by Application.setupLSP right after client.start — the
@@ -37,7 +38,7 @@ enum LSPServerSetup {
     /// forwarded: basedpyright accepts it only from the config file, so
     /// projects needing search paths write them into pyproject.toml.
     private static func pythonWorkspaceSettings(rootPath: String) -> [String: Any]? {
-        if let text = try? String(contentsOfFile: rootPath + "/pyproject.toml", encoding: .utf8) {
+        if let text = FileReader.text(at: rootPath + "/pyproject.toml") {
             guard !tomlHasSection(text, "tool.basedpyright"),
                   !tomlHasSection(text, "tool.pyright"),
                   !FileManager.default.fileExists(atPath: rootPath + "/pyrightconfig.json") else { return nil }
