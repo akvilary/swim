@@ -49,12 +49,16 @@ private func needsProc() -> Bool {
 
     @Test func theWorkingDirectoryIsTheCommands() async throws {
         guard hasSh else { return }
-        // The PHYSICAL path, both sides: on macOS the temp dir sits behind
-        // a symlink (/var → /private/var), which `pwd -P` names as
-        // it is and a resolving URL sees the same way.
+        // The PHYSICAL path, both sides through the ONE resolver: on
+        // macOS the temp dir sits behind a symlink (/var → /private/var),
+        // which `pwd -P` names with the /private and Foundation's
+        // resolver without it — the same resolver on both sides is what
+        // makes them agree (the first macOS run of this suite failed on
+        // exactly that).
         try await withTempDirectory("shell-pwd") { dir in
             let r = await Shell.run(executable: "/bin/sh", args: ["-c", "pwd -P"], workDir: dir)
-            #expect(r.stdout == URL(fileURLWithPath: dir).resolvingSymlinksInPath().path + "\n")
+            let printed = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(PathResolver.real(printed) == PathResolver.real(dir))
         }
     }
 
