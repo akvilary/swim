@@ -105,11 +105,13 @@ curl -fsSL https://raw.githubusercontent.com/akvilary/swim/main/install.sh | DES
 
 The installer verifies the archive against the checksum published with the release before it installs anything, and uses `sudo` only when the destination needs it.
 
+Where it goes follows one rule: the new version is placed where your shell already runs `swim` from — an older install found first in `PATH` is upgraded in place, through a symlink, so nothing in the shell changes — and with no `swim` in `PATH`, in `/usr/local/bin`. A `DESTDIR` you name is used as given. The installer then looks `swim` up in `PATH` the way a shell does, and says so when that is not the file it just installed — another install or another program ahead of it — naming the file and the fix (and `hash -r` after it, in a shell that ran `swim` before).
+
 On macOS the archive holds one small library beside the binary, `libswiftCompatibilitySpan.dylib`: macOS 13–15 do not carry it in the system (macOS 26 does), and the editor's process library needs it. Keep the two together when installing by hand — the binary looks for the library next to itself.
 
 The installer also drops **Symbols Nerd Font Mono** (a small icon-glyph font) into your user fonts directory — the file explorer's icons come from it when your terminal's main font lacks them (terminals pick it up through their own font fallback; no terminal settings are touched). Skip with `--no-font`; explorer icons then need `SWIM_ICONS` or a Nerd Font you already have.
 
-**Build from source** — a Swift toolchain **6.2 or newer** builds the project (the floor is `swift-tools-version` in Package.swift, which SwiftPM enforces as "this or later"; it is `swift-subprocess`'s own floor — 6.3 on Xcode 26.6 and 6.4.3 are both verified). On macOS that means Xcode 26 or newer. The two dependencies are fetched by SwiftPM and pinned in `Package.resolved`. The repo pins no exact toolchain: [swiftly](https://www.swift.org/install/) simply uses your default inside the repo. `build.sh` installs the result to `/usr/local/bin/swim` — the installer's destination, on sudo's secure path, so `sudo swim` works out of the box (sudo is used only when the destination needs it); `DESTDIR=~/.local/bin bash build.sh` keeps a user-prefix install without sudo.
+**Build from source** — a Swift toolchain **6.2 or newer** builds the project (the floor is `swift-tools-version` in Package.swift, which SwiftPM enforces as "this or later"; it is `swift-subprocess`'s own floor — 6.3 on Xcode 26.6 and 6.4.3 are both verified). On macOS that means Xcode 26 or newer. The two dependencies are fetched by SwiftPM and pinned in `Package.resolved`. The repo pins no exact toolchain: [swiftly](https://www.swift.org/install/) simply uses your default inside the repo. `build.sh` places the result by the installer's rule, through `install.sh --local`: in place where the shell runs `swim` from, else `/usr/local/bin` — on sudo's secure path, so `sudo swim` works out of the box (sudo is used only when the destination needs it); `DESTDIR=~/.local/bin bash build.sh` keeps a user-prefix install without sudo.
 
 Linux (Ubuntu / Pop!_OS / RHEL / Fedora):
 
@@ -162,7 +164,7 @@ What the session does for you (ADR 0005 for the full record):
 
 Caveats worth knowing:
 
-- The binary must be on sudo's `secure_path` for `sudo swim` to resolve — both the installer and `build.sh` put it in `/usr/local/bin`; a `DESTDIR=~/.local/bin` build needs the path spelled out (`sudo ~/.local/bin/swim`).
+- The binary must be on sudo's `secure_path` for `sudo swim` to resolve — both the installer and `build.sh` put it in `/usr/local/bin` unless they upgrade an existing install where it is; a `DESTDIR=~/.local/bin` build needs the path spelled out (`sudo ~/.local/bin/swim`).
 - `sudo` strips `COLORTERM` — for truecolor, run
   `sudo COLORTERM=truecolor swim` (no `-E` needed).
 - A repository owned by another account is refused ("dubious
