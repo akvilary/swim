@@ -9,7 +9,7 @@ let package = Package(
         // and macOS) — every child of the editor starts through it.
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.3"),
         // Its path type on Linux (`FilePath`; the SDK provides it on macOS).
-        .package(url: "https://github.com/apple/swift-system", from: "1.9.0"),
+        .package(url: "https://github.com/apple/swift-system", from: "1.9.1"),
     ],
     targets: [
         // Pure, dependency-free modules shared by the app and the tests.
