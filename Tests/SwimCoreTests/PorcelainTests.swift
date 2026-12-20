@@ -70,4 +70,84 @@ struct PorcelainTests {
         let entry = Porcelain.Entry(x: "A", y: "M", path: "f", origPath: nil)
         #expect(entry.changeClass == .unstaged)
     }
+
+    // MARK: The directory fold
+
+    /// Every directory below the root on a changed file's way down
+    /// takes the file's class; the file's own mark stays as it was.
+    @Test func theFoldMarksEveryDirectoryBelowTheRoot() {
+        #expect(GitChangeClass.foldedIntoDirectories(
+            ["/r/s/d/f.txt": .added], below: "/r") == [
+            "/r/s/d/f.txt": .added,
+            "/r/s/d": .added,
+            "/r/s": .added,
+        ])
+    }
+
+    /// The explorer's order: any unstaged change, else a new file,
+    /// else staged — a directory is blue only when EVERYTHING under it
+    /// sits in the index, green when nothing but new files are there.
+    @Test func aDirectoryTakesTheStrongestClassBelowIt() {
+        func directory(_ marks: [String: GitChangeClass]) -> GitChangeClass? {
+            GitChangeClass.foldedIntoDirectories(marks, below: "/r")["/r/s"]
+        }
+        #expect(directory(["/r/s/a": .staged]) == .staged)
+        #expect(directory(["/r/s/a": .added]) == .added)
+        #expect(directory(["/r/s/a": .unstaged]) == .unstaged)
+        // A new file beside a staged one: the directory is not fully
+        // staged — green outranks blue.
+        #expect(directory(["/r/s/a": .staged, "/r/s/b": .added]) == .added)
+        // Any unstaged change outranks both.
+        #expect(directory(["/r/s/a": .staged, "/r/s/b": .unstaged]) == .unstaged)
+        #expect(directory(["/r/s/a": .added, "/r/s/b": .unstaged]) == .unstaged)
+        #expect(directory(["/r/s/a": .staged, "/r/s/b": .added, "/r/s/c": .unstaged]) == .unstaged)
+        // The same classes on the other files: which file holds which
+        // class decides nothing.
+        #expect(directory(["/r/s/a": .added, "/r/s/b": .staged]) == .added)
+        #expect(directory(["/r/s/a": .unstaged, "/r/s/b": .staged, "/r/s/c": .added]) == .unstaged)
+    }
+
+    /// The fold knows its bounds: nothing at or above the root (no row
+    /// there), a path outside the root untouched, a sibling sharing a
+    /// name prefix another path, a directory git names itself (a
+    /// changed submodule) meeting a deeper mark, and the degenerate
+    /// shapes that must not trap.
+    @Test func theFoldKnowsItsBounds() {
+        // A file directly in the root: no directory to mark.
+        #expect(GitChangeClass.foldedIntoDirectories(["/r/a.txt": .unstaged], below: "/r")
+                == ["/r/a.txt": .unstaged])
+        // Outside the root: left as it is, nothing marked.
+        #expect(GitChangeClass.foldedIntoDirectories(["/elsewhere/s/a": .added], below: "/r")
+                == ["/elsewhere/s/a": .added])
+        // A sibling sharing a name prefix is another path.
+        let prefixed = GitChangeClass.foldedIntoDirectories(
+            ["/r/a.txt": .added, "/r/ab/c.txt": .staged], below: "/r")
+        #expect(prefixed["/r/ab"] == .staged)
+        #expect(prefixed["/r/a"] == nil)
+        #expect(prefixed.count == 3)
+        // A directory git names itself: the stronger of its own entry
+        // and the marks under it.
+        #expect(GitChangeClass.foldedIntoDirectories(
+            ["/r/sub": .staged, "/r/sub/x": .added], below: "/r")["/r/sub"] == .added)
+        #expect(GitChangeClass.foldedIntoDirectories(
+            ["/r/sub": .unstaged, "/r/sub/x": .added], below: "/r")["/r/sub"] == .unstaged)
+        // Sibling directories take their own classes.
+        let siblings = GitChangeClass.foldedIntoDirectories(
+            ["/r/s/a": .added, "/r/t/b": .unstaged], below: "/r")
+        #expect(siblings["/r/s"] == .added && siblings["/r/t"] == .unstaged)
+        // Degenerate shapes: the empty marks; the root itself with a
+        // trailing slash cuts to no components (`remainder`'s empty
+        // array) and marks nothing.
+        #expect(GitChangeClass.foldedIntoDirectories([:], below: "/r") == [:])
+        #expect(GitChangeClass.foldedIntoDirectories(["/r/": .added], below: "/r")
+                == ["/r/": .added])
+        // The filesystem root as the tree's root; a root with a
+        // trailing slash; exotic names as components.
+        #expect(GitChangeClass.foldedIntoDirectories(["/a/b/c.txt": .added], below: "/")["/a/b"]
+                == .added)
+        #expect(GitChangeClass.foldedIntoDirectories(["/r/s/f.txt": .added], below: "/r/")["/r/s"]
+                == .added)
+        #expect(GitChangeClass.foldedIntoDirectories(
+            ["/r/кв/иллица & «имя».txt": .added], below: "/r")["/r/кв"] == .added)
+    }
 }

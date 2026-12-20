@@ -567,7 +567,9 @@ class GitLogWindow: Window {
         pendingY = false
         dirty = true
         diffTask.start({
-            let result = await git.run(["show", hash])
+            // Shown, not parsed: `gitReadablePaths` keeps a non-ASCII
+            // name readable in the commit's header lines.
+            let result = await git.run(gitReadablePaths + ["show", hash])
             guard result.exitCode == 0 else {
                 return DiffFetch(lines: [], failed: true)
             }

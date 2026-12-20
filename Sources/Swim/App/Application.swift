@@ -570,18 +570,19 @@ class Application: WindowDelegate, LSPClientDelegate, GitManagerDelegate {
     /// idempotent for them — and defensive for a future caller passing
     /// a raw path, keeping didOpen/didChange/didClose/gd addressed to
     /// ONE document URI per file (a mismatch would silently drop the
-    /// incremental sync). Not percent-encoded — the symmetric decode in
-    /// pathFromUri tolerates it; exotic paths are a known shared edge.
+    /// incremental sync). The spelling of the URI is `FileURI`'s
+    /// (SwimCore): percent-encoded where a URI requires it.
     private func fileURI(_ path: String) -> String {
-        "file://" + PathResolver.normalize(path)
+        FileURI.encode(PathResolver.normalize(path))
     }
 
+    /// A server's URI back to a buffer path: `FileURI.decode` reads
+    /// either spelling — a server's encoded one, or a raw one — and the
+    /// identity is the buffer layer's, the one the tabs are keyed by.
+    /// Another scheme's URI is no path of ours: it comes back as it is.
     private func pathFromUri(_ uri: String) -> String {
         guard uri.hasPrefix("file://") else { return uri }
-        if let url = URL(string: uri), url.scheme == "file" {
-            return PathResolver.normalize(url.path)
-        }
-        return PathResolver.normalize(String(uri.dropFirst("file://".count)))
+        return PathResolver.normalize(FileURI.decode(uri))
     }
 
     /// What the editor needs a child for before its first frame: the

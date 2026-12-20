@@ -464,13 +464,18 @@ class SearchResultsWindow: Window {
 
     /// One tree row's cells. Node rows go through the shared pipeline
     /// (`Window.fileTreeRowCells` — the explorer's row look: tier
-    /// icons, brand colors, git-marked names) plus this tree's own
+    /// icons, brand colors, git-marked file names) plus this tree's own
     /// trailing run — the dim match-count badge; match rows render
     /// the whole WORD containing the match (`MatchWord` — SwimCore,
     /// tested): the match colored inside its word, bounded by
     /// spaces/brackets/quotes/punctuation, clipped by the window
     /// edge. The built cells' count is the row's width — the
     /// authority the horizontal scroll clamps against.
+    ///
+    /// A directory is never git-colored HERE: the marks carry a
+    /// directory's folded class for the explorer, and this tree hands
+    /// none of it over — the badge count is that row's only decoration,
+    /// and the explorer's guide down to a change is not this tree's job.
     private func resultRowCells(_ row: FileTree.Row, isSelected: Bool) -> [Cell] {
         let bg = Cell.highlight(isSelected, tint: Theme.bgHighlight, base: Theme.bgDark).bg
         switch row {
@@ -480,7 +485,7 @@ class SearchResultsWindow: Window {
                 depth: depth,
                 expanded: list.isExpanded(node),
                 selected: isSelected,
-                markFg: list.gitMarks[node.path]?.color
+                markFg: node.isDirectory ? nil : list.gitMarks[node.path]?.color
             )
             if let count = node.search?.matchCount {
                 cells += Self.textCells(" (\(count))", fg: Theme.comment, bg: bg)
@@ -533,7 +538,7 @@ class SearchResultsWindow: Window {
             let enumerator = fm.enumerator(atPath: dir)
             let excludedDirs: Set<String> = [".git", "node_modules", ".build", "build", "DerivedData"]
             while let relPath = enumerator?.nextObject() as? String {
-                let fullPath = (dir as NSString).appendingPathComponent(relPath)
+                let fullPath = TreePath.join(dir, relPath)
                 var isDir: ObjCBool = false
                 _ = fm.fileExists(atPath: fullPath, isDirectory: &isDir)
                 if isDir.boolValue {

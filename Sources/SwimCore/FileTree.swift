@@ -140,7 +140,7 @@ public struct FileTreeExpansion {
 
 /// The shared flatten: a `FileTreeNode` tree + its expansion state →
 /// the flat visible row list both windows navigate. Pure and
-/// dependency-free; tested in Tests/SwimCoreTests/FileTreeTests.swift.
+/// side-effect-free; tested in Tests/SwimCoreTests/FileTreeTests.swift.
 ///
 /// - The ROOT itself is never a row — its children sit at depth 0.
 ///   One rule for both trees: the explorer's top level is the working

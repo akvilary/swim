@@ -5,6 +5,16 @@ import SwimCore
 /// editor runs (a test stands a script in its place).
 let gitExecutable = "/usr/bin/git"
 
+/// What the two commands whose output the user READS with its paths
+/// carry — the panel's diff and the log's `git show`: git's own switch
+/// that stops it from spelling a non-ASCII path as a C string of octal
+/// escapes. Every output swim PARSES is read in git's machine format
+/// (`-z`) instead, where nothing is quoted; this pair is for the
+/// outputs it only shows, and it stays OFF the one-shot door: no
+/// parser, and no scripted stand-in in the tests, ever sees it. A name
+/// with a double quote in it git quotes regardless — its own rule.
+let gitReadablePaths = ["-c", "core.quotePath=false"]
+
 /// How every one-shot git command of the manager goes out: with git's
 /// global option that forbids OPTIONAL locks. A background `git status`
 /// otherwise refreshes the index under a commit or a checkout running at
@@ -141,7 +151,9 @@ struct GitDecorations: Sendable, Equatable {
     var fileUnstaged: Set<Int> = []
     /// Explorer name marks by absolute path (the explorer's own view
     /// of the tree), classified by the shared SwimCore
-    /// `GitChangeClass`.
+    /// `GitChangeClass`: every changed FILE, and every directory below
+    /// the tree's root with a change under it — the strongest class of
+    /// what it holds (`GitChangeClass.foldedIntoDirectories`).
     var marks: [String: GitChangeClass] = [:]
 
     /// Reads the decorations of `filePath` below `root`, in `dir`. Only
@@ -151,17 +163,51 @@ struct GitDecorations: Sendable, Equatable {
     static func read(in dir: String, root: String, executable: String, inspecting filePath: String?) async -> GitDecorations {
         var stats = GitDecorations()
 
-        let numstat = await gitCommand(executable, ["diff", "HEAD", "--numstat"], in: dir)
-        for line in numstat.stdout.split(separator: "\n") {
-            let cols = line.split(separator: "\t")
-            guard cols.count >= 3 else { continue }
-            let a = Int(cols[0]) ?? 0
-            let d = Int(cols[1]) ?? 0
-            stats.added += a
-            stats.deleted += d
-            if let filePath, PathResolver.normalize(root + "/" + cols[2]) == filePath {
-                stats.fileAdded = a
-                stats.fileDeleted = d
+        // Two coordinate systems meet here: git reports repo-root-
+        // relative paths (root — as git resolves it, possibly past a
+        // symlinked cwd), while the explorer tree and editor paths
+        // live in the user's view of `dir`. Marks are keyed in the
+        // explorer's view — dir + the path's remainder below dir —
+        // so both a subdirectory root and a symlinked root resolve;
+        // the fallback (dir not under root) keys by the repo path.
+        // The physical spellings come from the one resolver.
+        let realRoot = PathResolver.real(root)
+        let realDir = PathResolver.real(dir)
+        // The starting directory's path below the repository root —
+        // "" when it IS the root, nil when it lies outside the
+        // repository (the fallback: the keys follow the repo paths).
+        let dirBelowRoot: String? = realDir == realRoot
+            ? "" : TreePath.subpath(of: realDir, under: realRoot)
+
+        // The prefix every key is built on — the tree's root as its
+        // rows spell it: the starting directory where it lies in the
+        // repository, the repository root in the fallback. ONE name
+        // for the keys and for the directory fold after the loop: the
+        // two cannot drift apart.
+        let base = dirBelowRoot == nil ? root : dir
+        // The open file the way git spells it: its path below the
+        // repository root, resolved through symlinks first (git's root
+        // is the resolved one), the view-relative fallback covering
+        // roots git reports verbatim; nil without a file to inspect or
+        // outside the repository. ONE conversion for everything that
+        // asks whether a repository path IS this file — the numstat
+        // line, the porcelain entry, the diff pathspec below.
+        let inspected: String? = filePath.flatMap {
+            TreePath.subpath(of: PathResolver.real($0), under: realRoot)
+                ?? TreePath.subpath(of: $0, under: root)
+        }
+
+        // The worktree's line totals, and the open file's own figures
+        // from the record that names it. Read with `-z` (`Numstat`):
+        // without it git quotes every non-ASCII path, and the record
+        // would never name the file it describes.
+        let numstat = await gitCommand(executable, ["diff", "HEAD", "--numstat", "-z"], in: dir)
+        for entry in Numstat.parse(numstat.stdout) {
+            stats.added += entry.added
+            stats.deleted += entry.deleted
+            if entry.path == inspected {
+                stats.fileAdded = entry.added
+                stats.fileDeleted = entry.deleted
             }
         }
 
@@ -170,46 +216,26 @@ struct GitDecorations: Sendable, Equatable {
         // file's XY class. Porcelain paths are repo-root-relative;
         // `--untracked-files=all` lists each file inside an
         // untracked directory instead of the collapsed `?? dir/`
-        // entry — the tree shows files, not the directory mark.
+        // entry — the tree shows files; a directory's mark is folded
+        // from theirs below.
         let porcelain = await gitCommand(executable,
                                          ["status", "--porcelain", "-z", "--untracked-files=all"],
                                          in: dir).stdout
 
-        // Two coordinate systems meet here: git reports repo-root-
-        // relative paths (root — as git resolves it, possibly past a
-        // symlinked cwd), while the explorer tree and editor paths
-        // live in the user's view of `dir`. Marks are keyed in the
-        // explorer's view — dir + the path's remainder below dir —
-        // so both a subdirectory root and a symlinked root resolve;
-        // the fallback (dir not under root) keys by the repo path.
-        let realRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
-        let realDir = URL(fileURLWithPath: dir).resolvingSymlinksInPath().path
-        let realFile = filePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
-        let subRel: String?
-        if realDir == realRoot {
-            subRel = ""
-        } else if realDir.hasPrefix(realRoot + "/") {
-            subRel = String(realDir.dropFirst(realRoot.count))
-        } else {
-            subRel = nil
-        }
-
         var openXY: (x: Character, y: Character)?
         for entry in Porcelain.parse(porcelain) {
-            let key: String?
-            if let subRel {
-                if subRel.isEmpty {
-                    key = dir + "/" + entry.path
-                } else if entry.path.hasPrefix(subRel.dropFirst() + "/") {
-                    key = dir + "/" + String(entry.path.dropFirst(subRel.count))
-                } else {
-                    key = nil  // elsewhere in the repo — not in the tree
-                }
+            // The entry's path below the tree's root — nil when the
+            // entry lies elsewhere in the repository, not in the tree;
+            // the repository root itself and the fallback take the
+            // repo path as it is.
+            let below: String?
+            if let dirBelowRoot, !dirBelowRoot.isEmpty {
+                below = TreePath.subpath(of: entry.path, under: dirBelowRoot)
             } else {
-                key = root + "/" + entry.path
+                below = entry.path
             }
-            if let filePath, let realFile,
-               root + "/" + entry.path == filePath || realRoot + "/" + entry.path == realFile {
+            let key = below.map { TreePath.join(base, $0) }
+            if let inspected, entry.path == inspected {
                 openXY = (entry.x, entry.y)
             }
             if let key, let cls = entry.changeClass {
@@ -217,15 +243,15 @@ struct GitDecorations: Sendable, Equatable {
             }
         }
 
-        guard let filePath, let realFile else { return stats }
+        // The directories take the strongest class of what changed
+        // below them: a collapsed, never-listed one shows that the way
+        // down to a change starts here.
+        stats.marks = GitChangeClass.foldedIntoDirectories(stats.marks, below: base)
+
+        guard let filePath else { return stats }
         stats.filePath = filePath
-        // Pathspec relative to the repo root, resolved through
-        // symlinks first (git's root is the resolved one); the
-        // view-relative fallback covers roots git reports verbatim.
-        guard let rel = realFile.hasPrefix(realRoot + "/")
-            ? String(realFile.dropFirst(realRoot.count + 1))
-            : filePath.hasPrefix(root + "/") ? String(filePath.dropFirst(root.count + 1)) : nil
-        else { return stats }
+        // The pathspec below is the open file's own repository path.
+        guard let inspected else { return stats }
 
         // Green in its entirety only when untracked — a staged add
         // is staged through and through (the cached diff covers the
@@ -250,7 +276,7 @@ struct GitDecorations: Sendable, Equatable {
         // edits on top (AM). Staged hunks are fetched for everything
         // tracked-or-staged; only an untracked file is green in its
         // entirety.
-        let spec = ":(top,literal)" + rel
+        let spec = ":(top,literal)" + inspected
         stats.fileUnstaged = HunkLines.changedLines(
             await gitCommand(executable, ["diff", "--unified=0", "--", spec], in: dir)
                 .stdout.split(separator: "\n", omittingEmptySubsequences: false))

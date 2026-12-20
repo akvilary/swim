@@ -1,7 +1,20 @@
+import SystemPackage
+
 /// The tree's STRING path-key conventions — one home for the tiny
 /// conventions the file-tree domain (FileTree/SearchTree + the two
 /// tree windows) keys its nodes, expansions and reveal walks by.
-/// Four pure functions, no Foundation, no state.
+/// Five pure functions, no Foundation, no state.
+///
+/// The tree spells a path as a `String` — node paths, the expansion
+/// sets, the git marks and the LSP uris are all keyed by them — and
+/// this is the ONE place a path becomes Swift System's `FilePath` and
+/// back. `FilePath` owns the arithmetic: the root, the separators,
+/// the comparison and the cut by whole components (it never touches
+/// the disk); the functions below only name the conventions over it.
+///
+/// `remainder` is THE rule — what lies strictly below a directory —
+/// and the other two readers derive from it: a path is below another
+/// when it has a remainder, and a subpath is that remainder as a path.
 ///
 /// Why NOT Foundation's normalizers, deliberately:
 /// - `NSString.standardizingPath` / `resolvingSymlinksInPath` resolve
@@ -15,60 +28,66 @@
 ///   string keys built through NSString vs URL.path would part for
 ///   any exotic name (spaces, Cyrillic — the cases SearchTreeTests
 ///   pins).
-/// - There is nothing to normalize: tree paths are CONSTRUCTED from
+/// - There is nothing to resolve: tree paths are CONSTRUCTED from
 ///   directory listings (clean components, no `.`/`..`), and the only
 ///   user-typed paths (the explorer's create/delete/rename) are
 ///   REJECTED by policy when unsafe — an error, never a rewrite.
 ///
-/// Dependency-free and side-effect-free; tested in
-/// Tests/SwimCoreTests/TreePathTests.swift.
+/// Side-effect-free; tested in Tests/SwimCoreTests/TreePathTests.swift.
 public enum TreePath {
 
     /// "<parent>/<component>" without doubling the slash at the
     /// filesystem root: `join("/", "a")` → `"/a"`, `join("/repo/",
     /// "src")` → `"/repo/src"`.
     public static func join(_ parent: String, _ component: String) -> String {
-        parent.hasSuffix("/") ? parent + component : parent + "/" + component
+        FilePath(parent).appending(component).string
     }
 
     /// A chain base: trailing slashes off (`"/repo//"` → `"/repo"`),
     /// the filesystem root `"/"` itself intact, an empty string
     /// passes through.
     public static func normalizedRoot(_ root: String) -> String {
-        var path = root
-        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
-        return path
+        FilePath(root).string
     }
 
-    /// Strictly below `parent` (a proper descendant): the prefix is
-    /// `parent + "/"`, so a sibling sharing a name prefix (`/a` vs
-    /// `/ab`) never matches, and equality never matches. A trailing
-    /// slash on `parent` is tolerated (normalized first). The
-    /// filesystem-root edge is correct BY CONSTRUCTION:
-    /// `isDescendant("/a", of: "/")` → true, `isDescendant("/", of:
-    /// "/")` → false (the naive `"/" + "/"` prefix would match
-    /// neither correctly).
-    public static func isDescendant(_ path: String, of parent: String) -> Bool {
-        let base = normalizedRoot(parent)
-        if base == "/" {
-            // Everything absolute is below the fs root except itself.
-            return path.count > 1 && path.hasPrefix("/")
-        }
-        return path.hasPrefix(base + "/")
-    }
-
-    /// The components of `path` strictly below `parent`; nil when
-    /// `path` is not a descendant (equality included). The check, the
-    /// cut and the split are ONE convention — the arithmetic cannot
-    /// disagree with the predicate it came from (a hand-rolled
-    /// `hasPrefix(parent + "/")` beside a `dropFirst(parent.count +
-    /// 1)` cancels itself out at the filesystem root: the prefix
-    /// `"//"` never matches, so the cut's off-by-one never ran —
-    /// coherent here by construction instead).
+    /// THE rule: the components of `path` strictly below `parent`;
+    /// nil when `path` is not a descendant — equality is not, a
+    /// sibling sharing a name prefix (`/a` vs `/ab`) is not, a longer
+    /// `parent` is not, an empty parent is nobody's, and neither is a
+    /// root the other does not have. A trailing slash on either side
+    /// is tolerated: separators are normalized before anything is
+    /// compared.
+    ///
+    /// Two spellings of one name are one path. The model keys by
+    /// `String`, whose equality is canonical — an NFC and an NFD
+    /// spelling of the same name are one key everywhere — so they must
+    /// meet here too. `FilePath` compares bytes: the prefix is first
+    /// asked of it, nothing allocated while both sides are spelled
+    /// alike (in a tree built from listings, always), and only when the
+    /// bytes disagree, of the components as `String`s. The count of
+    /// the parent's components is the cut either way — it does not
+    /// depend on a spelling.
     public static func remainder(of path: String, under parent: String) -> [String]? {
-        guard isDescendant(path, of: parent) else { return nil }
-        let base = normalizedRoot(parent)
-        let cut = base == "/" ? 1 : base.count + 1
-        return path.dropFirst(cut).split(separator: "/").map(String.init)
+        let path = FilePath(path), parent = FilePath(parent)
+        guard !parent.isEmpty, path.root == parent.root,
+              path.components.count > parent.components.count else { return nil }
+        guard path.starts(with: parent)
+            || path.components.map(\.string).starts(with: parent.components.map(\.string)) else { return nil }
+        return path.components.dropFirst(parent.components.count).map(\.string)
+    }
+
+    /// Strictly below `parent` — there is a remainder (see THE rule).
+    public static func isDescendant(_ path: String, of parent: String) -> Bool {
+        remainder(of: path, under: parent) != nil
+    }
+
+    /// The path of `path` strictly below `parent`, as a path —
+    /// `remainder` joined back: `subpath(of: "/repo/s/d/f", under:
+    /// "/repo")` → `"s/d/f"`; nil outside. What git and the tree hand
+    /// each other: an entry's path below the tree's root, a file's
+    /// below the repository's. Relative paths work the same way —
+    /// git's are.
+    public static func subpath(of path: String, under parent: String) -> String? {
+        remainder(of: path, under: parent)?.joined(separator: "/")
     }
 }

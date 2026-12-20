@@ -2,10 +2,12 @@ import Foundation
 import SwimCore
 
 /// Presentation side of the SwimCore `GitChangeClass`: the color a
-/// file name gets in a tree — the shared git-decoration palette
+/// name gets in a tree — the shared git-decoration palette
 /// (`Theme.stagedColor` / `Theme.unstagedColor`, green for additions),
-/// the same constants as the editor gutter and the panel letters.
-/// Directories are never marked, files only.
+/// the same constants as the editor gutter and the panel letters. A
+/// file's own class in both trees; a directory's folded class
+/// (`GitChangeClass.foldedIntoDirectories`) in the explorer alone — the
+/// search results hand a directory no mark.
 extension GitChangeClass {
     var color: Color {
         switch self {
@@ -89,7 +91,10 @@ final class TreeListController {
 
     /// Git name-coloring marks by absolute path (SwimCore
     /// `GitChangeClass`), delivered by the Application's background
-    /// status fetch. Keyed by path, not node identity: the dict
+    /// status fetch: every changed file, and every directory below the
+    /// root with a change under it — what the decorations folded from
+    /// the files, so a collapsed, never-listed directory is marked
+    /// without a walk. Keyed by path, not node identity: the dict
     /// survives tree rebuilds and lazy child loads untouched, and
     /// coloring is a pure lookup at draw time.
     private(set) var gitMarks: [String: GitChangeClass] = [:]
@@ -468,11 +473,13 @@ extension Window {
     /// level), one space, the tier icon (SwimCore `Icons` —
     /// directories open/closed by expansion, files typed by name; the
     /// brand color where the tier defines one, otherwise the row's
-    /// base fg), one space, the name (directories blue+bold; a file
-    /// the caller's `markFg` — the git name-coloring — else the
-    /// selection-aware base). Both tree windows build their node rows
-    /// through this one function: identical look by construction, and
-    /// the built cells' count is the row's terminal width — the width
+    /// base fg), one space, the name (blue+bold directories, the
+    /// selection-aware base for files — and, wherever the caller's
+    /// `markFg` is given, the git name-coloring: a file's own class,
+    /// the explorer's directory mark; the search tree gives none for a
+    /// directory). Both tree windows build their node rows through
+    /// this one function: identical look by construction, and the
+    /// built cells' count is the row's terminal width — the width
     /// authority the horizontal scroll clamps against.
     static func fileTreeRowCells(
         node: FileTreeNode,
@@ -485,18 +492,19 @@ extension Window {
         let bg = hl.bg
         let baseFg: Color = selected ? Theme.fg : Theme.fgDark
         let iconFg: Color = node.isDirectory ? Theme.blue : baseFg
-        // Git name coloring, files only: a new/untracked file is
-        // green, a fully staged change blue, any unstaged change
-        // teal. The mark wins over the selection text color — the
-        // row background already marks the selection; directories
-        // and clean files keep the base colors.
+        // Git name coloring: a new/untracked entry is green, a fully
+        // staged change blue, any unstaged change orange. A mark colors
+        // the name of any node it is given for — a file's own class, or
+        // (the explorer) a directory's folded class, the strongest of
+        // what changed below it; the icon keeps its kind's color. The
+        // mark wins over the selection text color — the row background
+        // already marks the selection; a directory without one stays
+        // blue, a clean file takes the base.
         let nameFg: Color
-        if node.isDirectory {
-            nameFg = Theme.blue
-        } else if let markFg {
+        if let markFg {
             nameFg = markFg
         } else {
-            nameFg = baseFg
+            nameFg = node.isDirectory ? Theme.blue : baseFg
         }
 
         let iconDef = node.isDirectory

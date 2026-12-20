@@ -183,6 +183,27 @@ import SwimCore
     /// An open diff follows the world: a change made outside the panel
     /// (a finished command) shows in it as soon as the next status
     /// lands.
+    /// The diff of a file with a non-ASCII name is READ, so its header
+    /// lines name the file as it is spelled: `gitReadablePaths` keeps
+    /// git from printing the name as octal escapes.
+    @Test func theDiffHeaderOfACyrillicNameIsReadable() async throws {
+        try await withTempDirectory("repo") { dir in
+            let file = "кв/заметка & «файл».txt"
+            let git = try await makeRepository(in: dir, committing: [file: "один\nдва\nтри\n"])
+            try write("один\nдва\n", to: dir + "/" + file)
+            let stub = StubDelegate()
+            let (w, relay) = await openPanel(git, stub: stub)
+
+            await act(.enter, on: w)
+            await eventually { !w.isDiffLoading }
+            let shown = rows(w).joined(separator: "\n")
+            #expect(shown.contains("--- a/" + file), "the header names the file as it is spelled")
+            #expect(!shown.contains("\\320"), "no octal escapes")
+            #expect(shown.contains("-три"))
+            withExtendedLifetime(relay) {}
+        }
+    }
+
     @Test func anOpenDiffFollowsAFinishedCommand() async throws {
         try await withTempDirectory("repo") { dir in
             let git = try await makeRepository(in: dir)

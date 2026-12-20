@@ -35,7 +35,7 @@ public struct SearchResult: Equatable, Sendable {
 /// search tree is a finished snapshot, read-only after `build`
 /// (expansion state does NOT live on the tree; the window keys it by
 /// node paths in `FileTreeExpansion` so it survives rebuilds across
-/// searches). Dependency-free and side-effect-free so it is
+/// searches). Pure and side-effect-free so it is
 /// unit-testable in isolation (Tests/SwimCoreTests/SearchTreeTests.swift);
 /// the consumer is SearchResultsWindow.
 public enum SearchTree {

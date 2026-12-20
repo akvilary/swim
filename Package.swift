@@ -8,13 +8,20 @@ let package = Package(
         // Processes: the Swift project's own cross-platform library (Linux
         // and macOS) — every child of the editor starts through it.
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.3"),
-        // Its path type on Linux (`FilePath`; the SDK provides it on macOS).
+        // The path type, `FilePath`: the tree's path conventions are computed
+        // by it (SwimCore's one dependency), and it is what the process
+        // library's paths are on Linux — the SDK provides it on macOS.
         .package(url: "https://github.com/apple/swift-system", from: "1.9.1"),
     ],
     targets: [
-        // Pure, dependency-free modules shared by the app and the tests.
+        // Pure modules shared by the app and the tests — their one
+        // dependency is Swift System's path type.
         .target(
             name: "SwimCore",
+            dependencies: [
+                .product(name: "SystemPackage", package: "swift-system",
+                         condition: .when(platforms: [.linux])),
+            ],
             path: "Sources/SwimCore"
         ),
         .executableTarget(
@@ -29,7 +36,11 @@ let package = Package(
         ),
         .testTarget(
             name: "SwimCoreTests",
-            dependencies: ["SwimCore"],
+            dependencies: [
+                "SwimCore",
+                .product(name: "SystemPackage", package: "swift-system",
+                         condition: .when(platforms: [.linux])),
+            ],
             path: "Tests/SwimCoreTests"
         ),
         // The app module's window-level wiring: the jump/reveal

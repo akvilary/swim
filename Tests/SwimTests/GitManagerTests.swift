@@ -89,7 +89,7 @@ import SwimCore
     /// The panel's list and the explorer's marks are two views of the
     /// repository, read by two status calls that differ in one flag: the
     /// list collapses an untracked directory into a row, the marks name
-    /// every file of it.
+    /// every file of it — and, folded from them, the directory itself.
     @Test func theThreeListsAndTheMarks() async throws {
         try await withTempDirectory("repo") { dir in
             let git = try await makeRepository(in: dir, committing: ["a.txt": "one\n", "b.txt": "one\n", "c.txt": "one\n"])
@@ -120,7 +120,135 @@ import SwimCore
                 dir + "/d.txt": .staged,
                 dir + "/u.txt": .added,
                 dir + "/dir/x.txt": .added,
-            ], "the explorer's view: every file, on its own")
+                dir + "/dir": .added,
+            ], "the explorer's view: every file on its own, and the untracked directory folded to green")
+        }
+    }
+
+    /// The explorer rooted in a SUBDIRECTORY of the repository: the
+    /// marks are keyed in its view (its path + the rest of the way
+    /// down), an entry elsewhere in the repository is not keyed at all,
+    /// and the directories between the root and a changed file take the
+    /// fold — the root itself and everything above it never do.
+    @Test func aSubdirectoryRootKeysTheMarksInItsOwnView() async throws {
+        try await withTempDirectory("repo") { dir in
+            _ = try await makeRepository(in: dir, committing: ["sub/a.txt": "one\n", "top.txt": "one\n"])
+            try write("two\n", to: dir + "/sub/a.txt")             // the worktree alone, below the root
+            try write("two\n", to: dir + "/top.txt")               // elsewhere in the repository
+            try write("u\n", to: dir + "/sub/new/deep/u.txt")      // untracked, two directories down
+
+            let git = GitManager(workingDirectory: dir + "/sub")
+            let relay = GitRelay()
+            git.delegate = relay
+            git.refresh(inspecting: nil)
+            await relay.awaitStatuses(1)
+            await relay.awaitDecorations(1)
+
+            #expect(git.decorations.marks == [
+                dir + "/sub/a.txt": .unstaged,
+                dir + "/sub/new": .added,
+                dir + "/sub/new/deep": .added,
+                dir + "/sub/new/deep/u.txt": .added,
+            ], "keyed below the subdirectory root alone, the directories folded")
+        }
+    }
+
+    /// The open file's own decorations below a SUBDIRECTORY root: git is
+    /// asked for the file by the path it spells the file — the file's
+    /// way down from the repository root — so its figures (the numstat
+    /// line that names it) and its hunks (the diff pathspec) are read.
+    @Test func theDecorationsOfAFileBelowASubdirectoryRoot() async throws {
+        try await withTempDirectory("repo") { dir in
+            _ = try await makeRepository(in: dir, committing: ["sub/a.txt": "one\ntwo\nthree\n"])
+            try write("ONE\ntwo\nthree\nfour\n", to: dir + "/sub/a.txt")   // line 1 changed, line 4 added: the worktree alone
+            let git = GitManager(workingDirectory: dir + "/sub")
+            let relay = GitRelay()
+            git.delegate = relay
+            git.refresh(inspecting: dir + "/sub/a.txt")
+            await relay.awaitStatuses(1)
+            await relay.awaitDecorations(1)
+
+            #expect(git.decorations.filePath == dir + "/sub/a.txt")
+            #expect(git.fileAdded == 2 && git.fileDeleted == 1, "the numstat line that names the file")
+            #expect(git.decorations.fileUnstaged == [0, 3], "its hunks, 0-based: lines 1 and 4")
+            #expect(git.decorations.fileStaged == [])
+        }
+    }
+
+    /// The explorer's root reached through a SYMLINK: git names the
+    /// repository by its physical path, the tree by the link's — both
+    /// resolve to one directory, and the marks take the tree's spelling.
+    /// The link stands OUTSIDE the repository: inside, git would list
+    /// it as an untracked entry of its own.
+    @Test func aSymlinkedRootKeysTheMarksInTheLinksView() async throws {
+        try await withTempDirectory("links") { dir in
+            let repo = dir + "/repo"
+            _ = try await makeRepository(in: repo, committing: ["a.txt": "one\n"])
+            try write("two\n", to: repo + "/a.txt")
+            try FileManager.default.createSymbolicLink(atPath: dir + "/link", withDestinationPath: repo)
+            let git = GitManager(workingDirectory: dir + "/link")
+            let relay = GitRelay()
+            git.delegate = relay
+            git.refresh(inspecting: nil)
+            await relay.awaitStatuses(1)
+            await relay.awaitDecorations(1)
+
+            #expect(git.decorations.marks == [dir + "/link/a.txt": .unstaged])
+        }
+    }
+
+    /// The open file's own figures for a name git would quote: the
+    /// numstat line is read with `-z` (`Numstat`), so the record names
+    /// the file as it is spelled, and its figures are found.
+    @Test func theFiguresOfAFileWithACyrillicNameAreRead() async throws {
+        try await withTempDirectory("repo") { dir in
+            let file = "кв/заметка & «файл».txt"
+            _ = try await makeRepository(in: dir, committing: [file: "один\nдва\nтри\n"])
+            try write("один\nдва\nчетыре\nпять\n", to: dir + "/" + file)   // a line changed, a line added: the worktree alone
+            let git = GitManager(workingDirectory: dir)
+            let relay = GitRelay()
+            git.delegate = relay
+            git.refresh(inspecting: dir + "/" + file)
+            await relay.awaitStatuses(1)
+            await relay.awaitDecorations(1)
+
+            #expect(git.added == 2 && git.deleted == 1, "the worktree's totals")
+            #expect(git.fileAdded == 2 && git.fileDeleted == 1, "the numstat record names the file, unquoted")
+            #expect(git.decorations.fileUnstaged == [2, 3], "its hunks, 0-based: lines 3 and 4")
+        }
+    }
+
+    /// A hunk patch is built from the diff the panel shows — a command
+    /// that carries `gitReadablePaths` for a readable header — and is fed
+    /// to `git apply` through the door, which carries none of it: a raw
+    /// header of a non-ASCII name is applied all the same.
+    @Test func aHunkPatchOfACyrillicNameAppliesThroughTheDoor() async throws {
+        try await withTempDirectory("repo") { dir in
+            let file = "кв/заметка & «файл».txt"
+            let git = try await makeRepository(in: dir, committing: [file: "один\nдва\nтри\n"])
+            try write("один\nдва\n", to: dir + "/" + file)
+
+            // What GitPanelWindow does: the diff, then the header before
+            // the first hunk and the hunk's lines, each on its own line.
+            let diff = await git.run(gitReadablePaths + ["diff", "--unified=0", "--", ":(top,literal)" + file])
+            #expect(diff.exitCode == 0, "git diff failed: \(diff.stderr)")
+            let lines = diff.combined.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let hunkStart = lines.firstIndex { $0.hasPrefix("@@") }
+            let firstHunk = try #require(hunkStart, "the diff has a hunk")
+            #expect(lines[0].contains(file), "the header names the file as it is spelled")
+            var patch = ""
+            for line in lines[..<firstHunk] { patch += line + "\n" }      // the header
+            for line in lines[firstHunk...] { patch += line + "\n" }      // the first hunk — here the only one
+
+            let staged = await git.run(["apply", "--cached"], stdin: patch)
+            #expect(staged.exitCode == 0, "git staged failed: \(staged.stderr)")
+            let stagedFigures = Numstat.parse(await git.run(["diff", "--cached", "--numstat", "-z"]).stdout)
+            #expect(stagedFigures.count == 1 && stagedFigures.first?.added == 0 && stagedFigures.first?.deleted == 1
+                    && stagedFigures.first?.path == file, "the hunk is in the index: \(stagedFigures)")
+
+            let unstaged = await git.run(["apply", "--reverse", "--cached"], stdin: patch)
+            #expect(unstaged.exitCode == 0, "git unstaged failed: \(unstaged.stderr)")
+            #expect(await git.run(["diff", "--cached", "--numstat", "-z"]).stdout.isEmpty)
         }
     }
 

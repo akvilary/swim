@@ -217,7 +217,7 @@ class FileExplorerWindow: Window {
         var dirs = [FileTreeNode]()
         var files = [FileTreeNode]()
         for name in sorted {
-            let fullPath = (path as NSString).appendingPathComponent(name)
+            let fullPath = TreePath.join(path, name)
             var isDir: ObjCBool = false
             _ = fm.fileExists(atPath: fullPath, isDirectory: &isDir)
             let entry = FileTreeNode(
@@ -430,11 +430,9 @@ class FileExplorerWindow: Window {
     }
 
     /// Relative path of an absolute tree path (nil outside the root) —
-    /// the check, the cut and the split are one convention
-    /// (`TreePath.remainder`).
+    /// the tree's one cut (`TreePath.subpath`).
     private func relativePath(of absolute: String) -> String? {
-        guard let parts = TreePath.remainder(of: absolute, under: currentDirectory) else { return nil }
-        return parts.joined(separator: "/")
+        TreePath.subpath(of: absolute, under: currentDirectory)
     }
 
     /// Common `create`/`delete` argument parsing: trims, rejects absolute
@@ -552,7 +550,7 @@ class FileExplorerWindow: Window {
             return
         }
         let wantsDirectory = rawArg.trimmingCharacters(in: .whitespaces).hasSuffix("/")
-        let absolute = (currentDirectory as NSString).appendingPathComponent(parts.joined(separator: "/"))
+        let absolute = TreePath.join(currentDirectory, parts.joined(separator: "/"))
         let fm = FileManager.default
         guard !fm.fileExists(atPath: absolute) else {
             delegate?.reportError("create: already exists")
@@ -590,7 +588,7 @@ class FileExplorerWindow: Window {
             delegate?.reportError("delete: invalid path")
             return
         }
-        let absolute = (currentDirectory as NSString).appendingPathComponent(parts.joined(separator: "/"))
+        let absolute = TreePath.join(currentDirectory, parts.joined(separator: "/"))
         guard FileManager.default.fileExists(atPath: absolute) else {
             delegate?.reportError("delete: not found")
             return
@@ -641,7 +639,7 @@ class FileExplorerWindow: Window {
             return
         }
         let parent = fromRoot ? currentDirectory : (old as NSString).deletingLastPathComponent
-        let new = (parent as NSString).appendingPathComponent(newParts.joined(separator: "/"))
+        let new = TreePath.join(parent, newParts.joined(separator: "/"))
         guard old != new else {
             delegate?.reportError("rename: same path")
             return
@@ -731,7 +729,7 @@ class FileExplorerWindow: Window {
         let ext = hasExt ? ns.substring(from: dot) : ""
         func candidate(_ n: Int) -> String {
             let suffix = n == 0 ? "" : (n == 1 ? " copy" : " copy \(n)")
-            return (dir as NSString).appendingPathComponent("\(base)\(suffix)\(ext)")
+            return TreePath.join(dir, "\(base)\(suffix)\(ext)")
         }
         let fm = FileManager.default
         var n = 0

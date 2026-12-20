@@ -708,8 +708,12 @@ class GitPanelWindow: Window {
             // and the diff header stays root-relative. The root is the
             // status landing's: a diff is only ever asked for a row that
             // landing brought.
+            // Shown, not parsed: `gitReadablePaths` keeps a non-ASCII
+            // name readable in the header lines. The hunk patches built
+            // from these lines go to `git apply` through the door
+            // without the pair — it takes a raw header all the same.
             let dir = untracked && !root.isEmpty ? root : directory
-            let result = await git.run(args, workDir: dir)
+            let result = await git.run(gitReadablePaths + args, workDir: dir)
             return result.combined.split(separator: "\n", omittingEmptySubsequences: false)
         }, delivering: diffLanded)
     }
