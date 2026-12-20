@@ -9,8 +9,9 @@ let package = Package(
         // and macOS) — every child of the editor starts through it.
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.3"),
         // The path type, `FilePath`: the tree's path conventions are computed
-        // by it (SwimCore's one dependency), and it is what the process
-        // library's paths are on Linux — the SDK provides it on macOS.
+        // by it — SwimCore's one dependency, declared for every platform. The
+        // module is NOT in the macOS SDK: `Swim` reaches it there only through
+        // the process library's own dependency, a path SwimCore does not have.
         .package(url: "https://github.com/apple/swift-system", from: "1.9.1"),
     ],
     targets: [
@@ -19,8 +20,7 @@ let package = Package(
         .target(
             name: "SwimCore",
             dependencies: [
-                .product(name: "SystemPackage", package: "swift-system",
-                         condition: .when(platforms: [.linux])),
+                .product(name: "SystemPackage", package: "swift-system"),
             ],
             path: "Sources/SwimCore"
         ),
@@ -38,8 +38,7 @@ let package = Package(
             name: "SwimCoreTests",
             dependencies: [
                 "SwimCore",
-                .product(name: "SystemPackage", package: "swift-system",
-                         condition: .when(platforms: [.linux])),
+                .product(name: "SystemPackage", package: "swift-system"),
             ],
             path: "Tests/SwimCoreTests"
         ),
